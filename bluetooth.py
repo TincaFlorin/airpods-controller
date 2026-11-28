@@ -38,6 +38,8 @@ RETRY_INTERVAL_MS = 3000
 HANDSHAKE_FALLBACK_MS = 400
 BLE_SCAN_TIMEOUT_MS = 5000
 BLE_RESTART_DELAY_MS = 2000
+# Ignore distant BLE Proximity Pairing advertisements to reduce accidental spoofing from nearby devices
+BLE_MIN_RSSI = -75
 
 BLUETOOTHCTL_LINE_RE = re.compile(r"^Device\s+([0-9A-Fa-f:]{17})\s+(.+)$")
 
@@ -93,12 +95,12 @@ class L2CAPClient(QObject):
     connected = Signal()
     disconnected = Signal()
     status_changed = Signal(str)
-    battery_received = Signal(dict)
+    battery_received = Signal(object)
     mode_received = Signal(str)
 
     # Internal signals bridge the background connect thread back onto the Qt UI thread
-    _socket_ready = Signal(object)
-    _connect_failed = Signal(str)
+    _socket_ready = Signal(int, object)
+    _connect_failed = Signal(int, str)
 
     def __init__(self, parent: QObject | None = None):
         super().__init__(parent)
@@ -107,6 +109,8 @@ class L2CAPClient(QObject):
         self.notifier: QSocketNotifier | None = None
         self._target_mac = ""
         self._connecting = False
+        self._closed = False
+        self._connect_seq = 0
         self._features_sent = False
         self._notify_sent = False
 
@@ -126,24 +130,37 @@ class L2CAPClient(QObject):
         """Return True when an active L2CAP socket is open."""
         return self.sock is not None
 
+    @property
+    def target_mac(self) -> str:
+        """Return the last MAC address targeted by `connect_to()`."""
+        return self._target_mac
+
     def connect_to(self, mac: str, force: bool = False) -> None:
         """Initiate an asynchronous L2CAP connection to `mac`."""
+        if self._closed:
+            return
         self._target_mac = mac
-        if force and self.sock is not None:
-            self.cleanup_socket()
+        if force:
+            # Invalidate any in-flight connect worker from a previous target/attempt
+            self._connect_seq += 1
+            self._connecting = False
+            if self.sock is not None:
+                self.cleanup_socket()
         if self.sock is not None or self._connecting or not mac:
             return
 
         self._connecting = True
         self._retry_timer.stop()
+        self._connect_seq += 1
+        seq = self._connect_seq
         # Run blocking L2CAP connect() on a daemon thread so the Qt UI thread never stalls
-        threading.Thread(target=self._connect_worker, args=(mac,), daemon=True).start()
+        threading.Thread(target=self._connect_worker, args=(mac, seq), daemon=True).start()
 
     def _retry_connect(self) -> None:
         if self._target_mac:
             self.connect_to(self._target_mac)
 
-    def _connect_worker(self, mac: str) -> None:
+    def _connect_worker(self, mac: str, seq: int) -> None:
         """Open the blocking L2CAP socket off the UI thread, then hand off via signals."""
         sock = None
         try:
@@ -152,17 +169,24 @@ class L2CAPClient(QObject):
             sock.connect((mac, AAP_PSM))
             # Switch to non-blocking before handing off to Qt's QSocketNotifier event loop
             sock.setblocking(False)
-            self._socket_ready.emit(sock)
+            self._socket_ready.emit(seq, sock)
         except Exception as exc:
             if sock is not None:
                 try:
                     sock.close()
                 except OSError:
                     pass
-            self._connect_failed.emit(str(exc))
+            self._connect_failed.emit(seq, str(exc))
 
-    def _on_connected(self, sock: socket.socket) -> None:
+    def _on_connected(self, seq: int, sock: socket.socket) -> None:
         """Attach QSocketNotifier and start the staged AAP handshake."""
+        if self._closed or seq != self._connect_seq:
+            try:
+                sock.close()
+            except OSError:
+                pass
+            return
+
         self._connecting = False
         self.cleanup_socket()
 
@@ -196,8 +220,10 @@ class L2CAPClient(QObject):
             self._notify_sent = True
             self.send_packet(NOTIFY_REQ_PACKET)
 
-    def _on_connect_failed(self, err: str) -> None:
+    def _on_connect_failed(self, seq: int, err: str) -> None:
         """Report friendly connection status and schedule a retry."""
+        if self._closed or seq != self._connect_seq:
+            return
         self._connecting = False
         if "timed out" in err or "Host is down" in err or "Connection refused" in err:
             msg = "Waiting for AirPods (case closed / disconnected)..."
@@ -229,10 +255,17 @@ class L2CAPClient(QObject):
                 pass
             self.sock = None
 
-    def close(self) -> None:
-        """Release all timers and socket resources on application shutdown."""
+    def stop_retries(self) -> None:
+        """Stop reconnect retries and invalidate any in-flight connection attempt."""
+        self._connect_seq += 1
+        self._connecting = False
         self._retry_timer.stop()
         self.cleanup_socket()
+
+    def close(self) -> None:
+        """Release all timers and socket resources on application shutdown."""
+        self._closed = True
+        self.stop_retries()
 
     def send_packet(self, raw: bytes) -> bool:
         """Send a raw AAP packet over the active L2CAP socket."""
@@ -279,7 +312,7 @@ class L2CAPClient(QObject):
 class BLEBatteryWatcher(QObject):
     """Scans for Apple BLE Proximity Pairing advertisements while L2CAP is disconnected."""
 
-    battery_received = Signal(dict)
+    battery_received = Signal(object)
 
     def __init__(self, parent: QObject | None = None):
         super().__init__(parent)
@@ -316,6 +349,9 @@ class BLEBatteryWatcher(QObject):
             self._restart_timer.start(BLE_RESTART_DELAY_MS)
 
     def _on_device(self, info: QBluetoothDeviceInfo, *_) -> None:
+        rssi = info.rssi()
+        if rssi != 0 and rssi < BLE_MIN_RSSI:
+            return
         raw = bytes(info.manufacturerData(APPLE_MANUFACTURER_ID))
         pods = parse_ble_battery(raw)
         if pods is not None:

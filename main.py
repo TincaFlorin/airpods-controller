@@ -8,6 +8,7 @@ System resources managed by this module:
   `$XDG_RUNTIME_DIR/airpods-kde-controller-<uid>` to focus the existing window on relaunch.
 """
 
+import html
 import os
 import re
 import sys
@@ -150,6 +151,8 @@ class AirPodsManager(QWidget):
                 target_idx = idx
                 break
         self.device_combo.setCurrentIndex(target_idx)
+        if self._selected_mac().lower() != prev_mac.lower() and not self.l2cap.is_connected():
+            self._load_saved_mode()
 
     def _selected_mac(self) -> str:
         """Extract the MAC address from the selected combo item or user-edited text."""
@@ -168,6 +171,12 @@ class AirPodsManager(QWidget):
         mac = self._selected_mac()
         if not mac:
             return
+        if not MAC_RE.fullmatch(mac):
+            self.l2cap.stop_retries()
+            self.batt_lbl.setText("Invalid Bluetooth MAC address")
+            return
+        if force and mac.lower() != self.l2cap.target_mac.lower():
+            self._load_saved_mode()
         if force or self.batt_lbl.text() == "Battery: Disconnected":
             self.batt_lbl.setText("Connecting...")
         self.l2cap.connect_to(mac, force=force)
@@ -177,12 +186,13 @@ class AirPodsManager(QWidget):
         self._set_active_mode(self._current_mode)
 
     def _on_l2cap_disconnected(self) -> None:
+        self._has_battery = False
         self._set_active_mode(self._current_mode)
         self.ble_watcher.start()
 
     def _on_status_changed(self, text: str) -> None:
         if not self._has_battery:
-            self.batt_lbl.setText(text)
+            self.batt_lbl.setText(html.escape(text))
 
     def _on_ble_battery(self, pods: dict[int, tuple[int, int]]) -> None:
         if not self.l2cap.is_connected():
@@ -207,8 +217,11 @@ class AirPodsManager(QWidget):
     def _save_mode(self, mode: str) -> None:
         """Persist the active listening mode for the currently selected device MAC."""
         mac = self._selected_mac()
-        if mac:
-            self.settings.setValue(self._mode_settings_key(mac), mode)
+        if not mac:
+            return
+        key = self._mode_settings_key(mac)
+        if self.settings.value(key) != mode:
+            self.settings.setValue(key, mode)
             self.settings.sync()
 
     def _select_mode(self, mode: str) -> None:
@@ -305,12 +318,14 @@ def main() -> int:
     # Remove any stale socket file left behind by an unclean exit before binding
     QLocalServer.removeServer(server_name)
     server = QLocalServer(app)
+    server.setSocketOptions(QLocalServer.SocketOption.UserAccessOption)
     if not server.listen(server_name):
-        return 0
+        print(f"Warning: single-instance IPC disabled ({server.errorString()})", file=sys.stderr)
+    else:
+        app.aboutToQuit.connect(server.close)
 
     window = AirPodsManager()
     server.newConnection.connect(lambda: _activate_existing_window(window, server))
-    app.aboutToQuit.connect(server.close)
     window.show()
     return app.exec()
 
