@@ -2,17 +2,20 @@
 set -e
 
 APP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-VENV_PY="$APP_DIR/airpods_venv/bin/python"
+VENV_DIR="$APP_DIR/airpods_venv"
+VENV_PY="$VENV_DIR/bin/python"
+DESKTOP_DIR="$HOME/.local/share/applications"
+DESKTOP_FILE="$DESKTOP_DIR/airpods-manager.desktop"
 
-if [ ! -x "$VENV_PY" ]; then
-    echo "Error: Could not find $VENV_PY" >&2
-    exit 1
-fi
+install_app() {
+    if [ ! -x "$VENV_PY" ]; then
+        echo "Error: Could not find $VENV_PY" >&2
+        exit 1
+    fi
 
-DESKTOP_FILE="$HOME/.local/share/applications/airpods-manager.desktop"
-mkdir -p "$HOME/.local/share/applications"
+    mkdir -p "$DESKTOP_DIR"
 
-cat > "$DESKTOP_FILE" <<EOF
+    cat > "$DESKTOP_FILE" <<EOF
 [Desktop Entry]
 Type=Application
 Name=AirPods Manager
@@ -25,6 +28,37 @@ Categories=Utility;AudioVideo;
 StartupWMClass=airpods
 EOF
 
-chmod +x "$DESKTOP_FILE"
-update-desktop-database "$HOME/.local/share/applications" 2>/dev/null || true
-echo "Installed using $VENV_PY!"
+    chmod +x "$DESKTOP_FILE"
+    update-desktop-database "$DESKTOP_DIR" 2>/dev/null || true
+    echo "Installed using $VENV_PY!"
+}
+
+uninstall_app() {
+    rm -f "$DESKTOP_FILE"
+    update-desktop-database "$DESKTOP_DIR" 2>/dev/null || true
+
+    rm -rf "$VENV_DIR" "$APP_DIR/__pycache__"
+    rm -rf \
+        "$HOME/.config/AirPods KDE Controller" \
+        "$HOME/.local/share/AirPods KDE Controller" \
+        "$HOME/.cache/AirPods KDE Controller"
+
+    echo "Uninstalled AirPods Manager and cleaned up app data."
+}
+
+case "${1:-install}" in
+    install)
+        install_app
+        ;;
+    uninstall|--uninstall|-u)
+        uninstall_app
+        ;;
+    -h|--help)
+        echo "Usage: $0 [install|uninstall]"
+        ;;
+    *)
+        echo "Unknown option: $1" >&2
+        echo "Usage: $0 [install|uninstall]" >&2
+        exit 1
+        ;;
+esac
