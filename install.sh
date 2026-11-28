@@ -20,7 +20,7 @@ install_app() {
 Type=Application
 Name=AirPods Manager
 Comment=Control AirPods ANC modes and view battery
-Exec="$VENV_PY" "$APP_DIR/airpods_manager.py"
+Exec="$VENV_PY" "$APP_DIR/main.py"
 Path=$APP_DIR
 Icon=$APP_DIR/airpods.svg
 Terminal=false

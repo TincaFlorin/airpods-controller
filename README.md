@@ -22,7 +22,7 @@ A lightweight PySide6 (Qt6) desktop utility for Linux/KDE to manage AirPods Nois
 python3 -m venv airpods_venv
 source airpods_venv/bin/activate
 pip install PySide6
-python3 airpods_manager.py
+python3 main.py
 ```
 
 ## Desktop Entry Install / Uninstall
