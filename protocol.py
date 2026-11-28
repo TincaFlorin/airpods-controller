@@ -1,7 +1,7 @@
 """Apple Accessory Protocol (AAP) and BLE Proximity Pairing packet definitions and parsers.
 
 This module is pure Python (no Qt or socket dependencies) so packet framing and
-battery/mode decoding can be maintained and unit-tested independently.
+battery/mode/sensor decoding can be maintained and unit-tested independently.
 """
 
 # Bluetooth Classic L2CAP Protocol/Service Multiplexer (PSM) for Apple Accessory Protocol
@@ -13,7 +13,9 @@ BLE_PROXIMITY_PREFIX = b"\x07\x19"
 
 # Incoming AAP packet headers over L2CAP
 BATTERY_PACKET_HEADER = b"\x04\x00\x04\x00\x04\x00"
+EAR_DETECTION_HEADER = b"\x04\x00\x04\x00\x06\x00"
 MODE_PACKET_HEADER = b"\x04\x00\x04\x00\x09\x00\x0d"
+CONVERSATION_PACKET_HEADER = b"\x04\x00\x04\x00\x09\x00\x28"
 HANDSHAKE_ACK_HEADER = b"\x01\x00\x04\x00"
 FEATURES_ACK_HEADER = b"\x04\x00\x04\x00\x2b\x00"
 
@@ -30,12 +32,24 @@ MODE_NAMES = {
     4: "Adaptive",
 }
 
-# Listening mode control packets exposed as UI buttons ("Off" is intentionally omitted)
+# Listening mode control packets exposed in the UI
 MODE_PACKETS = {
+    "Off": b"\x04\x00\x04\x00\x09\x00\x0d\x01\x00\x00\x00",
     "ANC": b"\x04\x00\x04\x00\x09\x00\x0d\x02\x00\x00\x00",
     "Transparency": b"\x04\x00\x04\x00\x09\x00\x0d\x03\x00\x00\x00",
     "Adaptive": b"\x04\x00\x04\x00\x09\x00\x0d\x04\x00\x00\x00",
 }
+
+# Conversational Awareness control packets (AAP 0x09 0x00 0x28)
+CONVERSATION_PACKETS = {
+    True: b"\x04\x00\x04\x00\x09\x00\x28\x01\x00\x00\x00",
+    False: b"\x04\x00\x04\x00\x09\x00\x28\x02\x00\x00\x00",
+}
+
+# Ear detection pod placement states (AAP 0x06 0x00)
+EAR_IN_EAR = 0
+EAR_OUT_OF_EAR = 1
+EAR_IN_CASE = 2
 
 # Pod identifiers used in AAP battery packets (0x02 = Right, 0x04 = Left, 0x08 = Case)
 POD_RIGHT = 2
@@ -95,3 +109,21 @@ def parse_aap_mode(data: bytes) -> str | None:
     if not data.startswith(MODE_PACKET_HEADER) or len(data) < 8:
         return None
     return MODE_NAMES.get(data[7])
+
+
+def parse_aap_ear_detection(data: bytes) -> tuple[int, int] | None:
+    """Parse an L2CAP AAP ear-detection packet into `(primary_state, secondary_state)`."""
+    if not data.startswith(EAR_DETECTION_HEADER) or len(data) < 8:
+        return None
+    return (data[6], data[7])
+
+
+def parse_aap_conversation_awareness(data: bytes) -> bool | None:
+    """Parse an L2CAP AAP Conversational Awareness notification (`True`=on, `False`=off)."""
+    if not data.startswith(CONVERSATION_PACKET_HEADER) or len(data) < 8:
+        return None
+    if data[7] == 1:
+        return True
+    if data[7] == 2:
+        return False
+    return None

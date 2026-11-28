@@ -1,0 +1,157 @@
+"""Linux/KDE desktop integrations: MPRIS2 media control, notifications, and XDG autostart.
+
+System resources managed by this module:
+- Session D-Bus (`QDBusConnection.sessionBus()`) for querying and pausing/resuming active
+  `org.mpris.MediaPlayer2.*` media players on ear-detection changes.
+- `notify-send` subprocess fallback for desktop notifications when no `QSystemTrayIcon`
+  is visible.
+- XDG autostart `.desktop` entry (`$XDG_CONFIG_HOME/autostart/airpods-manager.desktop`).
+"""
+
+import os
+import subprocess
+from pathlib import Path
+
+from PySide6.QtDBus import QDBusConnection, QDBusInterface, QDBusMessage, QDBusVariant
+
+MPRIS_PREFIX = "org.mpris.MediaPlayer2."
+MPRIS_PATH = "/org/mpris/MediaPlayer2"
+MPRIS_PLAYER_IFACE = "org.mpris.MediaPlayer2.Player"
+
+
+def autostart_desktop_path() -> Path:
+    """Return the XDG autostart desktop entry path for the current user."""
+    config_home = os.environ.get("XDG_CONFIG_HOME")
+    base = Path(config_home) if config_home else Path.home() / ".config"
+    return base / "autostart" / "airpods-manager.desktop"
+
+
+def is_autostart_enabled(path: Path | None = None) -> bool:
+    """Return True if the autostart `.desktop` entry currently exists."""
+    target = path or autostart_desktop_path()
+    return target.is_file()
+
+
+def set_autostart_enabled(
+    enabled: bool,
+    python_exe: str,
+    script_path: Path,
+    icon_path: Path,
+    path: Path | None = None,
+) -> None:
+    """Create or remove the XDG autostart `.desktop` entry (launches minimized to tray)."""
+    target = path or autostart_desktop_path()
+    if not enabled:
+        target.unlink(missing_ok=True)
+        return
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    content = "\n".join(
+        [
+            "[Desktop Entry]",
+            "Type=Application",
+            "Name=AirPods Manager",
+            "Comment=Control AirPods ANC modes and view battery",
+            f'Exec="{python_exe}" "{script_path}" --tray',
+            f"Path={script_path.parent}",
+            f"Icon={icon_path}",
+            "Terminal=false",
+            "Categories=Utility;AudioVideo;",
+            "StartupWMClass=airpods",
+            "X-KDE-autostart-phase=2",
+            "",
+        ]
+    )
+    target.write_text(content, encoding="utf-8")
+
+
+def send_desktop_notification(title: str, body: str, icon_name: str = "audio-headphones") -> bool:
+    """Send a desktop notification via `notify-send` as a fallback when tray popups are unavailable."""
+    try:
+        subprocess.Popen(
+            ["notify-send", "-a", "AirPods Manager", "-i", icon_name, title, body],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        return True
+    except Exception:
+        return False
+
+
+class MPRISController:
+    """Pauses active MPRIS2 media players when an earbud is removed and resumes them when replaced."""
+
+    def __init__(self) -> None:
+        self._paused_services: list[str] = []
+
+    @staticmethod
+    def _list_mpris_services(bus: QDBusConnection) -> list[str]:
+        msg = QDBusMessage.createMethodCall(
+            "org.freedesktop.DBus",
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus",
+            "ListNames",
+        )
+        reply = bus.call(msg)
+        if reply.type() != QDBusMessage.MessageType.ReplyMessage or not reply.arguments():
+            return []
+        names = reply.arguments()[0]
+        if not isinstance(names, list):
+            return []
+        return [str(name) for name in names if str(name).startswith(MPRIS_PREFIX)]
+
+    @staticmethod
+    def _playback_status(bus: QDBusConnection, service: str) -> str:
+        iface = QDBusInterface(service, MPRIS_PATH, "org.freedesktop.DBus.Properties", bus)
+        reply = iface.call("Get", MPRIS_PLAYER_IFACE, "PlaybackStatus")
+        if reply.type() == QDBusMessage.MessageType.ReplyMessage and reply.arguments():
+            val = reply.arguments()[0]
+            if isinstance(val, QDBusVariant):
+                val = val.variant()
+            return str(val)
+        return ""
+
+    @staticmethod
+    def _call_player(bus: QDBusConnection, service: str, method: str) -> bool:
+        msg = QDBusMessage.createMethodCall(service, MPRIS_PATH, MPRIS_PLAYER_IFACE, method)
+        reply = bus.call(msg)
+        return reply.type() != QDBusMessage.MessageType.ErrorMessage
+
+    def pause_playing(self) -> list[str]:
+        """Pause every currently playing MPRIS2 player and remember it for auto-resume."""
+        try:
+            bus = QDBusConnection.sessionBus()
+            if not bus.isConnected():
+                return []
+            paused: list[str] = []
+            for service in self._list_mpris_services(bus):
+                if self._playback_status(bus, service) == "Playing":
+                    if self._call_player(bus, service, "Pause"):
+                        paused.append(service)
+            if paused:
+                for service in paused:
+                    if service not in self._paused_services:
+                        self._paused_services.append(service)
+            return paused
+        except Exception:
+            return []
+
+    def resume_paused(self) -> list[str]:
+        """Resume only the MPRIS2 players previously paused by `pause_playing()`."""
+        if not self._paused_services:
+            return []
+        resumed: list[str] = []
+        try:
+            bus = QDBusConnection.sessionBus()
+            if bus.isConnected():
+                for service in self._paused_services:
+                    if self._call_player(bus, service, "Play"):
+                        resumed.append(service)
+        except Exception:
+            pass
+        self._paused_services.clear()
+        return resumed
+
+    def clear(self) -> None:
+        """Forget previously paused players (e.g. on disconnect)."""
+        self._paused_services.clear()

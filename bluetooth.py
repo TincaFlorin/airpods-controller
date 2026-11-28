@@ -28,6 +28,8 @@ from protocol import (
     NOTIFY_REQ_PACKET,
     SET_FEATURES_PACKET,
     parse_aap_battery,
+    parse_aap_conversation_awareness,
+    parse_aap_ear_detection,
     parse_aap_mode,
     parse_ble_battery,
 )
@@ -97,6 +99,8 @@ class L2CAPClient(QObject):
     status_changed = Signal(str)
     battery_received = Signal(object)
     mode_received = Signal(str)
+    ear_detection_received = Signal(object)
+    conversation_awareness_received = Signal(bool)
 
     # Internal signals bridge the background connect thread back onto the Qt UI thread
     _socket_ready = Signal(int, object)
@@ -307,6 +311,14 @@ class L2CAPClient(QObject):
         mode = parse_aap_mode(data)
         if mode is not None:
             self.mode_received.emit(mode)
+
+        ears = parse_aap_ear_detection(data)
+        if ears is not None:
+            self.ear_detection_received.emit(ears)
+
+        conv = parse_aap_conversation_awareness(data)
+        if conv is not None:
+            self.conversation_awareness_received.emit(conv)
 
 
 class BLEBatteryWatcher(QObject):

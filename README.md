@@ -4,11 +4,13 @@ A lightweight PySide6 (Qt6) desktop utility for Linux/KDE to manage AirPods Nois
 
 ## Features
 
-- **Noise Control Modes**: Switch between `ANC`, `Transparency`, and `Adaptive` over Bluetooth Classic L2CAP (`0x1001`).
-- **Battery & Charging Status**: Displays Left, Right, and Case battery percentages, highlighting charging components in green with a `⚡` indicator.
-- **Bluetooth Device Selector**: Lists paired/known Bluetooth devices via `bluetoothctl devices` so you can select your AirPods by name (or enter a MAC address manually).
-- **Auto-Connect & BLE Fallback**: Automatically retries L2CAP connection when the case is closed and listens for Apple BLE Proximity Pairing (`0x004C`) advertisements to show 10%-step battery/charging updates while disconnected.
-- **Case Battery Caching**: Keeps the last known Case battery percentage visible after both earbuds are removed from the case.
+- **Noise Control Modes**: Switch between `Off`, `ANC`, `Transparency`, and `Adaptive` over Bluetooth Classic L2CAP (`0x1001`), plus toggle **Conversation Awareness** (`0x28`).
+- **Battery Cards & Charging Status**: Displays Left, Right, and Case progress bars and battery percentages, highlighting charging components in green with a `⚡` indicator.
+- **System Tray & Autostart**: Minimizes to the KDE system tray with quick mode-switching actions, live tooltip summary, and a **Start on login** toggle (`~/.config/autostart/airpods-manager.desktop`).
+- **Auto-Pause on Ear Removal**: Detects single-bud and dual-bud in-ear status (`0x06 0x00`) and automatically pauses/resumes active MPRIS2 media players (e.g. Spotify, Firefox) over session D-Bus.
+- **Low-Battery Notifications**: Alerts when Left, Right, or Case drops to `≤20%` while discharging.
+- **CLI / Shortcut Control**: Run `--mode <off|anc|transparency|adaptive>`, `--cycle-mode`, or `--tray` to control the running instance via local IPC (ideal for KDE Global Shortcuts).
+- **Bluetooth Device Selector & BLE Fallback**: Queries BlueZ D-Bus (`org.bluez`) with `bluetoothctl` fallback, retries L2CAP automatically, caches Case battery, and falls back to Apple BLE Proximity Pairing (`0x004C`) advertisements while disconnected.
 
 ## Requirements
 
@@ -25,6 +27,14 @@ pip install PySide6
 python3 main.py
 ```
 
+CLI options for shortcuts or autostart:
+
+```bash
+./airpods_venv/bin/python main.py --tray
+./airpods_venv/bin/python main.py --mode anc
+./airpods_venv/bin/python main.py --cycle-mode
+```
+
 ## Desktop Entry Install / Uninstall
 
 To install the `.desktop` launcher into `~/.local/share/applications/airpods-manager.desktop`:
@@ -33,12 +43,16 @@ To install the `.desktop` launcher into `~/.local/share/applications/airpods-man
 ./install.sh
 ```
 
-To remove the desktop entry and clean up `airpods_venv`, `__pycache__`, and app data directories:
+To remove the desktop entry (and autostart entry) and clean up `airpods_venv`, `__pycache__`, and app data directories:
 
 ```bash
 ./install.sh uninstall
 ```
 
-## Notes
+## Testing
 
-- The AirPods charging case has no Bluetooth radio of its own; it reports its battery through the earbuds while at least one earbud is in the case, and via BLE advertisements while charging or shortly after opening/closing the lid.
+Run the offline `unittest` suite (covers `protocol`, `bluetooth`, `desktop`, and `main` GUI/IPC/persistence with mocked Bluetooth/D-Bus/`socketpair`, no AirPods hardware required):
+
+```bash
+QT_QPA_PLATFORM=offscreen ./airpods_venv/bin/python -m unittest discover -s tests -v
+```

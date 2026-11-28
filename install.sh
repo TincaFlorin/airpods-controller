@@ -34,7 +34,7 @@ EOF
 }
 
 uninstall_app() {
-    rm -f "$DESKTOP_FILE"
+    rm -f "$DESKTOP_FILE" "$HOME/.config/autostart/airpods-manager.desktop"
     update-desktop-database "$DESKTOP_DIR" 2>/dev/null || true
 
     rm -rf "$VENV_DIR" "$APP_DIR/__pycache__"
