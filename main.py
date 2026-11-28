@@ -1,6 +1,3 @@
-'''
- python3 -m venv airpods_venv && source airpods_venv/bin/activate && pip install PySide6 && python3 main.py
-'''
 import re, sys, socket, subprocess, threading
 from PySide6.QtWidgets import QApplication, QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QComboBox
 from PySide6.QtCore import QSocketNotifier, QTimer, Signal
