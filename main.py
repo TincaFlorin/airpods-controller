@@ -11,9 +11,11 @@ import socket
 import subprocess
 import sys
 import threading
+from pathlib import Path
 
 from PySide6.QtBluetooth import QBluetoothDeviceDiscoveryAgent, QBluetoothDeviceInfo
-from PySide6.QtCore import QSocketNotifier, QTimer, Signal
+from PySide6.QtCore import QSocketNotifier, QStandardPaths, QTimer, Signal
+from PySide6.QtDBus import QDBusConnection, QDBusMessage
 from PySide6.QtGui import QIcon
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import (
@@ -25,6 +27,9 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+
+APP_ID = "io.github.TincaFlorin.AirPodsManager"
+ICON_PATH = Path(__file__).resolve().parent / "airpods.svg"
 
 # Bluetooth / Apple Accessory Protocol (AAP) constants
 AAP_PSM = 0x1001
@@ -54,8 +59,33 @@ BLUETOOTHCTL_LINE_RE = re.compile(r"^Device\s+([0-9A-Fa-f:]{17})\s+(.+)$")
 
 
 def _list_paired_devices() -> list[tuple[str, str]]:
-    """Return `(mac, name)` pairs for Bluetooth devices known to `bluetoothctl`."""
+    """Return `(mac, name)` pairs for known Bluetooth devices via BlueZ D-Bus (or bluetoothctl)."""
     devices: list[tuple[str, str]] = []
+    try:
+        bus = QDBusConnection.systemBus()
+        if bus.isConnected():
+            msg = QDBusMessage.createMethodCall(
+                "org.bluez",
+                "/",
+                "org.freedesktop.DBus.ObjectManager",
+                "GetManagedObjects",
+            )
+            reply = bus.call(msg)
+            if reply.type() == QDBusMessage.MessageType.ReplyMessage and reply.arguments():
+                managed = reply.arguments()[0]
+                if isinstance(managed, dict):
+                    for interfaces in managed.values():
+                        dev = interfaces.get("org.bluez.Device1") if isinstance(interfaces, dict) else None
+                        if isinstance(dev, dict) and "Address" in dev:
+                            mac = str(dev["Address"])
+                            name = str(dev.get("Name") or dev.get("Alias") or mac).strip()
+                            devices.append((mac, name))
+                    if devices:
+                        return devices
+    except Exception:
+        pass
+
+    # Fallback for environments where QtDBus cannot reach org.bluez directly
     try:
         out = subprocess.check_output(
             ["bluetoothctl", "devices"],
@@ -133,7 +163,10 @@ class AirPodsManager(QWidget):
 
     def __init__(self):
         super().__init__()
-        self.setWindowIcon(QIcon("airpods.svg"))
+        icon = QIcon.fromTheme(APP_ID)
+        if icon.isNull() and ICON_PATH.exists():
+            icon = QIcon(str(ICON_PATH))
+        self.setWindowIcon(icon)
         self.setWindowTitle("AirPods KDE Controller")
 
         self.sock: socket.socket | None = None
@@ -413,8 +446,13 @@ def _activate_existing_window(window: AirPodsManager, server: QLocalServer) -> N
 def main() -> int:
     """Start the AirPods Manager GUI, or focus the existing instance if already running."""
     app = QApplication(sys.argv)
-    # Scope the IPC socket name to the current user UID to avoid multi-user conflicts in /tmp
-    server_name = f"airpods-kde-controller-{os.getuid()}"
+    app.setApplicationName("AirPods Manager")
+    app.setDesktopFileName(APP_ID)
+
+    # Use XDG_RUNTIME_DIR when available so single-instance IPC works both natively and in Flatpak
+    runtime_dir = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.RuntimeLocation)
+    base_name = f"airpods-kde-controller-{os.getuid()}"
+    server_name = os.path.join(runtime_dir, base_name) if runtime_dir else base_name
 
     # Probe for an already-running instance; connecting triggers it to raise its window
     probe = QLocalSocket()
