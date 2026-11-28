@@ -1,8 +1,12 @@
 """Apple Accessory Protocol (AAP) and BLE Proximity Pairing packet definitions and parsers.
 
-This module is pure Python (no Qt or socket dependencies) so packet framing and
-battery/mode/sensor decoding can be maintained and unit-tested independently.
+This module is pure Python (no Qt or socket dependencies) so packet framing,
+model capability profiles, and battery/mode/sensor decoding can be maintained and
+unit-tested independently.
 """
+
+from dataclasses import dataclass
+import re
 
 # Bluetooth Classic L2CAP Protocol/Service Multiplexer (PSM) for Apple Accessory Protocol
 AAP_PSM = 0x1001
@@ -51,7 +55,9 @@ EAR_IN_EAR = 0
 EAR_OUT_OF_EAR = 1
 EAR_IN_CASE = 2
 
-# Pod identifiers used in AAP battery packets (0x02 = Right, 0x04 = Left, 0x08 = Case)
+# Pod identifiers used in AAP battery packets
+# (0x01 = Single headset e.g. AirPods Max, 0x02 = Right, 0x04 = Left, 0x08 = Case)
+POD_SINGLE = 1
 POD_RIGHT = 2
 POD_LEFT = 4
 POD_CASE = 8
@@ -60,6 +66,68 @@ POD_CASE = 8
 STATUS_CHARGING = 1
 STATUS_DISCHARGING = 2
 STATUS_DISCONNECTED = 4
+
+APPLE_MODALIAS_RE = re.compile(r"v004[Cc]p([0-9A-Fa-f]{4})")
+
+ALL_MODES: tuple[str, ...] = ("Off", "ANC", "Transparency", "Adaptive")
+PRO_GEN1_MODES: tuple[str, ...] = ("Off", "ANC", "Transparency")
+
+
+@dataclass(frozen=True)
+class AirPodsModel:
+    """Hardware capability profile for an AirPods generation identified by Apple Product ID."""
+
+    product_id: int | None
+    name: str
+    supported_modes: tuple[str, ...]
+    supports_conversation_awareness: bool
+    has_case: bool = True
+    is_single_battery: bool = False
+
+
+# Apple Bluetooth Product IDs (Vendor 0x004C) across AirPods generations
+AIRPODS_MODELS: dict[int, AirPodsModel] = {
+    0x2002: AirPodsModel(0x2002, "AirPods (1st Gen)", (), False),
+    0x200F: AirPodsModel(0x200F, "AirPods (2nd Gen)", (), False),
+    0x2013: AirPodsModel(0x2013, "AirPods (3rd Gen)", (), False),
+    0x2019: AirPodsModel(0x2019, "AirPods 4", (), False),
+    0x201B: AirPodsModel(0x201B, "AirPods 4 (ANC)", ALL_MODES, True),
+    0x200E: AirPodsModel(0x200E, "AirPods Pro (1st Gen)", PRO_GEN1_MODES, False),
+    0x2014: AirPodsModel(0x2014, "AirPods Pro 2 (Lightning)", ALL_MODES, True),
+    0x2024: AirPodsModel(0x2024, "AirPods Pro 2 (USB-C)", ALL_MODES, True),
+    0x2027: AirPodsModel(0x2027, "AirPods Pro 3", ALL_MODES, True),
+    0x200A: AirPodsModel(
+        0x200A, "AirPods Max (Lightning)", PRO_GEN1_MODES, False, has_case=False, is_single_battery=True
+    ),
+    0x201F: AirPodsModel(
+        0x201F, "AirPods Max (USB-C)", PRO_GEN1_MODES, False, has_case=False, is_single_battery=True
+    ),
+}
+
+# Permissive fallback when BlueZ/BLE does not expose an Apple Product ID
+UNKNOWN_AIRPODS_MODEL = AirPodsModel(None, "AirPods (Unknown Model)", ALL_MODES, True)
+
+
+def get_airpods_model(product_id: int | None) -> AirPodsModel:
+    """Return the capability profile for `product_id`, or `UNKNOWN_AIRPODS_MODEL` if unknown."""
+    if product_id is None:
+        return UNKNOWN_AIRPODS_MODEL
+    return AIRPODS_MODELS.get(product_id, UNKNOWN_AIRPODS_MODEL)
+
+
+def parse_apple_modalias(modalias: str) -> int | None:
+    """Extract the Apple Bluetooth Product ID from a BlueZ Modalias string (e.g. `bluetooth:v004Cp2014d...`)."""
+    match = APPLE_MODALIAS_RE.search(modalias)
+    if not match:
+        return None
+    return int(match.group(1), 16)
+
+
+def parse_ble_model_id(raw: bytes) -> int | None:
+    """Extract the 16-bit little-endian Apple model ID from BLE Proximity Pairing data (bytes 3-4)."""
+    if len(raw) < 5 or not raw.startswith(BLE_PROXIMITY_PREFIX):
+        return None
+    return raw[3] | (raw[4] << 8)
 
 
 def ble_nibble_to_entry(nibble: int, charging_status: int) -> tuple[int, int]:

@@ -8,11 +8,11 @@ Guidance for AI coding agents working in this repository.
 
 ## Repository Structure
 
-- `main.py` — GUI (`AirPodsManager`), battery cards, `QSystemTrayIcon`, `QSettings` persistence, low-battery notifications, and `QLocalServer` single-instance/CLI IPC entry point (`--mode`, `--cycle-mode`, `--tray`).
-- `bluetooth.py` — BlueZ D-Bus / `bluetoothctl` device discovery (`list_paired_devices`), L2CAP AAP transport (`L2CAPClient`), and BLE battery scanning (`BLEBatteryWatcher`).
+- `main.py` — GUI (`AirPodsManager`, `_EqualButtonRowLayout`), battery cards, `QSystemTrayIcon`, `QSettings` persistence, low-battery notifications, and `QLocalServer` single-instance/CLI IPC entry point (`--mode`, `--cycle-mode`, `--tray`).
+- `bluetooth.py` — BlueZ D-Bus / `bluetoothctl` device discovery and Product ID lookup (`list_paired_devices`, `get_device_product_id`), L2CAP AAP transport (`L2CAPClient`), and BLE battery/model scanning (`BLEBatteryWatcher`).
 - `desktop.py` — Linux/KDE desktop integrations: MPRIS2 D-Bus auto-pause/resume (`MPRISController`), `notify-send` notification fallback (`send_desktop_notification`), and XDG autostart `.desktop` management (`is_autostart_enabled`, `set_autostart_enabled`).
-- `protocol.py` — Pure-Python Apple Accessory Protocol (AAP) and BLE Proximity Pairing constants and packet parsers (`parse_ble_battery`, `parse_aap_battery`, `parse_aap_mode`, `parse_aap_ear_detection`, `parse_aap_conversation_awareness`, `ble_nibble_to_entry`).
-- `tests/test_app.py` — Offline `unittest` suite covering protocol parsing, `L2CAPClient` worker/handshake/race guards, `BLEBatteryWatcher`, `MPRISController` (`QDBusVariant` unwrapping), autostart, CLI/IPC, tray minimize/close behavior, battery cards, preference/mode persistence, and low-battery notifications.
+- `protocol.py` — Pure-Python Apple Accessory Protocol (AAP) and BLE Proximity Pairing constants, AirPods generation capability registry (`AIRPODS_MODELS`, `get_airpods_model`), and packet/Modalias parsers (`parse_ble_battery`, `parse_ble_model_id`, `parse_apple_modalias`, `parse_aap_battery`, `parse_aap_mode`, `parse_aap_ear_detection`, `parse_aap_conversation_awareness`, `ble_nibble_to_entry`).
+- `tests/test_app.py` — Offline `unittest` suite covering protocol parsing, generation capability gating, `L2CAPClient` worker/handshake/race guards, `BLEBatteryWatcher`, `MPRISController` (`QDBusVariant` unwrapping), autostart, CLI/IPC, tray minimize/close behavior, battery cards, equal-width mode buttons, preference/mode persistence, and low-battery notifications.
 - `install.sh` — Installs/uninstalls `~/.local/share/applications/airpods-manager.desktop` pointing to `airpods_venv/bin/python` and `airpods.svg`.
 - `airpods.svg` — Application icon fallback when no system theme icon matches `APP_ID`.
 - `README.md` — User-facing setup, CLI flags, usage, and feature documentation.
@@ -61,4 +61,5 @@ Guidance for AI coding agents working in this repository.
 - **PySide6 `Signal(object)` for `int`-keyed dicts**: Never use `Signal(dict)` for pod battery dictionaries (`dict[int, tuple[int, int]]`); Qt's `QVariantMap` conversion rejects non-string keys. Always use `Signal(object)`.
 - **PySide6 `QDBusVariant` unwrapping (`desktop.py`)**: `org.freedesktop.DBus.Properties.Get` via `QDBusInterface.call("Get", ...)` returns a `QDBusVariant` wrapper. Always unwrap `val.variant()` when `isinstance(val, QDBusVariant)` before converting to `str`.
 - **Qt threading & socket cleanup**: Never block the Qt main thread with `socket.connect()`. When closing the L2CAP socket in `L2CAPClient.cleanup_socket()`, always disable and `deleteLater()` `self.notifier` *before* closing the underlying file descriptor.
+- **Equal-dimension mode buttons (`main.py`)**: Listening-mode buttons use `MODE_BUTTON_STYLE` (explicit border/padding/radius on all states so `:checked` does not switch box-model sizing) inside `_EqualButtonRowLayout`, which reserves bold-label width and distributes any pixel remainder into inter-button gaps.
 - **Code style**: Follow existing Python 3 type annotations, concise docstrings, and module-level constants for protocol bytes/timings.

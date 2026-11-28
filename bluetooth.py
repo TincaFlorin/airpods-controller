@@ -31,7 +31,9 @@ from protocol import (
     parse_aap_conversation_awareness,
     parse_aap_ear_detection,
     parse_aap_mode,
+    parse_apple_modalias,
     parse_ble_battery,
+    parse_ble_model_id,
 )
 
 # Timings for socket connection, reconnect polling, and BLE scan cycling
@@ -46,9 +48,9 @@ BLE_MIN_RSSI = -75
 BLUETOOTHCTL_LINE_RE = re.compile(r"^Device\s+([0-9A-Fa-f:]{17})\s+(.+)$")
 
 
-def list_paired_devices() -> list[tuple[str, str]]:
-    """Return `(mac, name)` pairs for known Bluetooth devices via BlueZ D-Bus (or bluetoothctl)."""
-    devices: list[tuple[str, str]] = []
+def _fetch_bluez_devices() -> list[dict]:
+    """Return raw `org.bluez.Device1` property dicts from BlueZ D-Bus, or an empty list."""
+    result: list[dict] = []
     # Resource: System D-Bus connection to BlueZ ObjectManager (read-only query, no persistent handle)
     try:
         bus = QDBusConnection.systemBus()
@@ -66,13 +68,21 @@ def list_paired_devices() -> list[tuple[str, str]]:
                     for interfaces in managed.values():
                         dev = interfaces.get("org.bluez.Device1") if isinstance(interfaces, dict) else None
                         if isinstance(dev, dict) and "Address" in dev:
-                            mac = str(dev["Address"])
-                            name = str(dev.get("Name") or dev.get("Alias") or mac).strip()
-                            devices.append((mac, name))
-                    if devices:
-                        return devices
+                            result.append(dev)
     except Exception:
         pass
+    return result
+
+
+def list_paired_devices() -> list[tuple[str, str]]:
+    """Return `(mac, name)` pairs for known Bluetooth devices via BlueZ D-Bus (or bluetoothctl)."""
+    devices: list[tuple[str, str]] = []
+    for dev in _fetch_bluez_devices():
+        mac = str(dev["Address"])
+        name = str(dev.get("Name") or dev.get("Alias") or mac).strip()
+        devices.append((mac, name))
+    if devices:
+        return devices
 
     # Fallback subprocess resource for environments where QtDBus cannot reach org.bluez directly
     try:
@@ -89,6 +99,35 @@ def list_paired_devices() -> list[tuple[str, str]]:
     except Exception:
         pass
     return devices
+
+
+def get_device_product_id(mac: str) -> int | None:
+    """Look up the Apple Bluetooth Product ID for `mac` from BlueZ `Modalias` (or `bluetoothctl info`)."""
+    if not mac:
+        return None
+    target = mac.upper()
+    for dev in _fetch_bluez_devices():
+        if str(dev.get("Address", "")).upper() == target:
+            pid = parse_apple_modalias(str(dev.get("Modalias") or ""))
+            if pid is not None:
+                return pid
+
+    try:
+        out = subprocess.check_output(
+            ["bluetoothctl", "info", mac],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=2,
+        )
+        for line in out.splitlines():
+            stripped = line.strip()
+            if stripped.startswith("Modalias:"):
+                pid = parse_apple_modalias(stripped)
+                if pid is not None:
+                    return pid
+    except Exception:
+        pass
+    return None
 
 
 class L2CAPClient(QObject):
@@ -325,6 +364,7 @@ class BLEBatteryWatcher(QObject):
     """Scans for Apple BLE Proximity Pairing advertisements while L2CAP is disconnected."""
 
     battery_received = Signal(object)
+    model_detected = Signal(int)
 
     def __init__(self, parent: QObject | None = None):
         super().__init__(parent)
@@ -367,4 +407,7 @@ class BLEBatteryWatcher(QObject):
         raw = bytes(info.manufacturerData(APPLE_MANUFACTURER_ID))
         pods = parse_ble_battery(raw)
         if pods is not None:
+            model_id = parse_ble_model_id(raw)
+            if model_id is not None:
+                self.model_detected.emit(model_id)
             self.battery_received.emit(pods)

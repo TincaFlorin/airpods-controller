@@ -5,6 +5,7 @@ A lightweight PySide6 (Qt6) desktop utility for Linux/KDE to manage AirPods Nois
 ## Features
 
 - **Noise Control Modes**: Switch between `Off`, `ANC`, `Transparency`, and `Adaptive` over Bluetooth Classic L2CAP (`0x1001`), plus toggle **Conversation Awareness** (`0x28`).
+- **Multi-Generation Support & Capability Gating**: Automatically identifies AirPods 1/2/3/4, AirPods 4 (ANC), AirPods Pro 1/2/3, and AirPods Max (Lightning/USB-C) via BlueZ `Modalias` (with BLE fallback), enabling only the modes, Conversation Awareness, and battery cards (`Left`/`Right`/`Case` vs. single `Headphones`) supported by that generation and current connection state.
 - **Battery Cards & Charging Status**: Displays Left, Right, and Case progress bars and battery percentages, highlighting charging components in green with a `⚡` indicator.
 - **System Tray & Autostart**: Minimizes to the KDE system tray with quick mode-switching actions, live tooltip summary, and a **Start on login** toggle (`~/.config/autostart/airpods-manager.desktop`).
 - **Auto-Pause on Ear Removal**: Detects single-bud and dual-bud in-ear status (`0x06 0x00`) and automatically pauses/resumes active MPRIS2 media players (e.g. Spotify, Firefox) over session D-Bus.

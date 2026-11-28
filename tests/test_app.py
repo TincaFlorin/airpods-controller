@@ -9,7 +9,7 @@ from unittest.mock import MagicMock, patch
 
 from PySide6.QtCore import QSettings, QTimer
 from PySide6.QtDBus import QDBusMessage, QDBusVariant
-from PySide6.QtGui import QCloseEvent
+from PySide6.QtGui import QCloseEvent, QFont, QFontMetrics
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import QApplication
 
@@ -23,6 +23,44 @@ _APP = QApplication.instance() or QApplication([])
 
 
 class ProtocolTests(unittest.TestCase):
+    def test_airpods_generation_models_and_identifiers(self) -> None:
+        self.assertEqual(protocol.parse_apple_modalias("bluetooth:v004Cp2014d06A0"), 0x2014)
+        self.assertEqual(protocol.parse_apple_modalias("bluetooth:v004cp201bd0100"), 0x201B)
+        self.assertIsNone(protocol.parse_apple_modalias("bluetooth:v046DpB369d0012"))
+
+        ble_pkt = b"\x07\x19\x01\x0e\x20" + b"\x00" * 22
+        self.assertEqual(protocol.parse_ble_model_id(ble_pkt), 0x200E)
+        self.assertIsNone(protocol.parse_ble_model_id(b"\x07\x19\x01"))
+
+        # Non-ANC generations
+        for pid in (0x2002, 0x200F, 0x2013, 0x2019):
+            model = protocol.get_airpods_model(pid)
+            self.assertEqual(model.supported_modes, ())
+            self.assertFalse(model.supports_conversation_awareness)
+            self.assertFalse(model.is_single_battery)
+
+        # AirPods Pro 1: Off/ANC/Transparency, no Adaptive or Conversation Awareness
+        pro1 = protocol.get_airpods_model(0x200E)
+        self.assertEqual(pro1.supported_modes, ("Off", "ANC", "Transparency"))
+        self.assertFalse(pro1.supports_conversation_awareness)
+
+        # AirPods Pro 2/3 & AirPods 4 ANC: full mode suite + Conversation Awareness
+        for pid in (0x2014, 0x2024, 0x2027, 0x201B):
+            model = protocol.get_airpods_model(pid)
+            self.assertEqual(model.supported_modes, ("Off", "ANC", "Transparency", "Adaptive"))
+            self.assertTrue(model.supports_conversation_awareness)
+
+        # AirPods Max: single battery, no case, Off/ANC/Transparency
+        for pid in (0x200A, 0x201F):
+            max_model = protocol.get_airpods_model(pid)
+            self.assertEqual(max_model.supported_modes, ("Off", "ANC", "Transparency"))
+            self.assertFalse(max_model.has_case)
+            self.assertTrue(max_model.is_single_battery)
+            self.assertFalse(max_model.supports_conversation_awareness)
+
+        # Unknown model defaults to permissive mode support
+        self.assertEqual(protocol.get_airpods_model(None), protocol.UNKNOWN_AIRPODS_MODEL)
+
     def test_ble_nibble_to_entry_boundaries(self) -> None:
         self.assertEqual(
             protocol.ble_nibble_to_entry(0, protocol.STATUS_DISCHARGING),
@@ -122,13 +160,17 @@ class ProtocolTests(unittest.TestCase):
 
 
 class BluetoothTests(unittest.TestCase):
-    def test_list_paired_devices_dbus_and_fallback(self) -> None:
+    def test_list_paired_devices_and_product_id_lookup(self) -> None:
         reply = MagicMock()
         reply.type.return_value = QDBusMessage.MessageType.ReplyMessage
         reply.arguments.return_value = [
             {
                 "/org/bluez/hci0/dev_AA": {
-                    "org.bluez.Device1": {"Address": "AA:BB:CC:DD:EE:FF", "Name": "My AirPods"}
+                    "org.bluez.Device1": {
+                        "Address": "AA:BB:CC:DD:EE:FF",
+                        "Name": "My AirPods",
+                        "Modalias": "bluetooth:v004Cp2024d06A0",
+                    }
                 },
                 "/org/bluez/hci0/dev_11": {
                     "org.bluez.Device1": {"Address": "11:22:33:44:55:66", "Alias": "Speaker"}
@@ -143,6 +185,8 @@ class BluetoothTests(unittest.TestCase):
                 bluetooth.list_paired_devices(),
                 [("AA:BB:CC:DD:EE:FF", "My AirPods"), ("11:22:33:44:55:66", "Speaker")],
             )
+            self.assertEqual(bluetooth.get_device_product_id("aa:bb:cc:dd:ee:ff"), 0x2024)
+            self.assertIsNone(bluetooth.get_device_product_id("11:22:33:44:55:66"))
 
         bus.isConnected.return_value = False
         with (
@@ -158,10 +202,20 @@ class BluetoothTests(unittest.TestCase):
             )
 
         with (
+            patch("bluetooth.QDBusConnection.systemBus", return_value=bus),
+            patch(
+                "bluetooth.subprocess.check_output",
+                return_value="Name: AirPods 4\nModalias: bluetooth:v004Cp201Bd0100\n",
+            ),
+        ):
+            self.assertEqual(bluetooth.get_device_product_id("00:11:22:33:44:55"), 0x201B)
+
+        with (
             patch("bluetooth.QDBusConnection.systemBus", side_effect=RuntimeError("no dbus")),
             patch("bluetooth.subprocess.check_output", side_effect=OSError("no bluetoothctl")),
         ):
             self.assertEqual(bluetooth.list_paired_devices(), [])
+            self.assertIsNone(bluetooth.get_device_product_id("00:11:22:33:44:55"))
 
     def test_l2cap_connect_worker_success_and_failure(self) -> None:
         client = bluetooth.L2CAPClient()
@@ -382,13 +436,114 @@ class AppIntegrationTests(unittest.TestCase):
             os.environ["XDG_CONFIG_HOME"] = self._prev_xdg
         self._tmp.cleanup()
 
-    def _new_window(self, devices=None, initial_mode=None) -> main.AirPodsManager:
+    def _new_window(self, devices=None, initial_mode=None, product_id=None) -> main.AirPodsManager:
         if devices is None:
             devices = [("AA:BB:CC:DD:EE:FF", "AirPods Pro")]
-        with patch("main.list_paired_devices", return_value=devices):
+        with (
+            patch("main.list_paired_devices", return_value=devices),
+            patch("main.get_device_product_id", return_value=product_id),
+        ):
             w = main.AirPodsManager(initial_mode=initial_mode)
         w.l2cap.stop_retries()
         return w
+
+    def test_mode_buttons_have_equal_dimensions(self) -> None:
+        prev_font = _APP.font()
+        try:
+            _APP.setFont(QFont("DejaVu Sans", 10))
+            w = self._new_window()
+            w.show()
+            w.layout().activate()
+            _APP.processEvents()
+
+            # Check natural startup size, non-divisible-by-4 widths, and active/checked Transparency state
+            w._on_status_changed("Waiting for AirPods... (case closed / disconnected)")
+            for width in (w.width(), 443, 460, 461, 525):
+                w.resize(width, 260)
+                _APP.processEvents()
+                sizes = {(btn.width(), btn.height()) for btn in w.mode_buttons.values()}
+                self.assertEqual(len(sizes), 1, f"Buttons had uneven dimensions at width={width}: {sizes}")
+
+            for btn in w.mode_buttons.values():
+                btn.setEnabled(True)
+            w._set_active_mode("Transparency")
+            _APP.processEvents()
+            sizes_checked = {(btn.width(), btn.height()) for btn in w.mode_buttons.values()}
+            self.assertEqual(
+                len(sizes_checked), 1, f"Checked Transparency caused uneven dimensions: {sizes_checked}"
+            )
+            bold_font = QFont(w.mode_buttons["Transparency"].font())
+            bold_font.setBold(True)
+            bold_text_w = QFontMetrics(bold_font).horizontalAdvance("Transparency")
+            self.assertGreater(w.mode_buttons["Transparency"].width(), bold_text_w)
+
+            w._shutdown_resources()
+            w.deleteLater()
+        finally:
+            _APP.setFont(prev_font)
+
+    def test_control_enable_disable_by_connection_and_generation(self) -> None:
+        # 1. AirPods 2 (0x200F): no ANC/Transparency/Adaptive/Conversation Awareness even when connected
+        w_gen2 = self._new_window(product_id=0x200F)
+        self.assertEqual(w_gen2.device_model_lbl.text(), "Model: AirPods (2nd Gen)")
+        self.assertEqual(w_gen2.mode_lbl.text(), "Mode: Not supported (AirPods (2nd Gen))")
+        for btn in w_gen2.mode_buttons.values():
+            self.assertFalse(btn.isEnabled())
+        self.assertFalse(w_gen2.conv_chk.isEnabled())
+
+        s_app, s_dev = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        s_app.setblocking(False)
+        w_gen2.l2cap._on_connected(w_gen2.l2cap._connect_seq, s_app)
+        s_dev.recv(1024)
+        for btn in w_gen2.mode_buttons.values():
+            self.assertFalse(btn.isEnabled())
+        self.assertFalse(w_gen2.conv_chk.isEnabled())
+        w_gen2.cycle_mode()  # no-op when no modes are supported
+        s_dev.close()
+        w_gen2._shutdown_resources()
+        w_gen2.deleteLater()
+
+        # 2. AirPods Pro 1 (0x200E): disabled while disconnected; Off/ANC/Transparency enabled when connected
+        w_pro1 = self._new_window(product_id=0x200E)
+        for btn in w_pro1.mode_buttons.values():
+            self.assertFalse(btn.isEnabled())
+        self.assertFalse(w_pro1.conv_chk.isEnabled())
+
+        s_app, s_dev = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        s_app.setblocking(False)
+        w_pro1.l2cap._on_connected(w_pro1.l2cap._connect_seq, s_app)
+        s_dev.recv(1024)
+        self.assertTrue(w_pro1.mode_buttons["Off"].isEnabled())
+        self.assertTrue(w_pro1.mode_buttons["ANC"].isEnabled())
+        self.assertTrue(w_pro1.mode_buttons["Transparency"].isEnabled())
+        self.assertFalse(w_pro1.mode_buttons["Adaptive"].isEnabled())
+        self.assertFalse(w_pro1.conv_chk.isEnabled())
+
+        # cycle_mode skips unsupported Adaptive on Pro 1 (Transparency -> Off)
+        w_pro1._select_mode("Transparency")
+        self.assertEqual(s_dev.recv(1024), protocol.MODE_PACKETS["Transparency"])
+        w_pro1.cycle_mode()
+        self.assertEqual(s_dev.recv(1024), protocol.MODE_PACKETS["Off"])
+
+        # Disconnect disables controls again
+        w_pro1.l2cap._handle_disconnect()
+        for btn in w_pro1.mode_buttons.values():
+            self.assertFalse(btn.isEnabled())
+        s_dev.close()
+        w_pro1._shutdown_resources()
+        w_pro1.deleteLater()
+
+        # 3. AirPods Max (0x200A): single Headphones card, no Left/Right/Case cards
+        w_max = self._new_window(product_id=0x200A)
+        self.assertFalse(w_max._pod_cards[protocol.POD_SINGLE].isHidden())
+        self.assertTrue(w_max._pod_cards[protocol.POD_LEFT].isHidden())
+        self.assertTrue(w_max._pod_cards[protocol.POD_RIGHT].isHidden())
+        self.assertTrue(w_max._pod_cards[protocol.POD_CASE].isHidden())
+        w_max._update_battery({protocol.POD_RIGHT: (77, protocol.STATUS_DISCHARGING)})
+        self.assertEqual(w_max._pod_labels[protocol.POD_SINGLE].text(), "77%")
+        self.assertEqual(w_max.batt_lbl.text(), "Headphones: 77%")
+        w_max._shutdown_resources()
+        w_max.deleteLater()
 
     def test_cli_arg_parsing_and_socket_path(self) -> None:
         args = main._parse_args(["--mode", "ANC", "--cycle-mode", "--tray", "--unknown-qt-flag"])
@@ -419,7 +574,10 @@ class AppIntegrationTests(unittest.TestCase):
         w.device_combo.setEditText("Custom (33:33:33:33:33:33)")
         self.assertEqual(w._selected_mac(), "33:33:33:33:33:33")
 
-        with patch("main.list_paired_devices", return_value=[]):
+        with (
+            patch("main.list_paired_devices", return_value=[]),
+            patch("main.get_device_product_id", return_value=None),
+        ):
             w.refresh_devices()
         self.assertEqual(w._selected_mac(), w.default_mac)
         w._shutdown_resources()
@@ -505,7 +663,7 @@ class AppIntegrationTests(unittest.TestCase):
         self.assertEqual(s_dev.recv(1024), protocol.MODE_PACKETS["ANC"])
         self.assertEqual(w1.mode_lbl.text(), "Mode: ANC")
 
-        # Conversation Awareness notification and disconnected toggle guard
+        # Conversation Awareness notification
         s_dev.send(protocol.CONVERSATION_PACKETS[True])
         w1.l2cap._on_data()
         self.assertTrue(w1.conv_chk.isChecked())
@@ -514,11 +672,11 @@ class AppIntegrationTests(unittest.TestCase):
         s_dev.close()
         w1.deleteLater()
 
-        # Second instance restores persisted ANC mode; clicking while disconnected keeps it
+        # Second instance restores persisted ANC mode; clicking disabled button while disconnected keeps it
         w2 = self._new_window()
         self.assertEqual(w2.mode_lbl.text(), "Mode: ANC (Last known)")
         self.assertTrue(w2.mode_buttons["ANC"].isChecked())
-        w2.mode_buttons["Adaptive"].click()
+        w2._select_mode("Adaptive")
         self.assertEqual(w2.mode_lbl.text(), "Mode: ANC (Last known)")
         self.assertTrue(w2.mode_buttons["ANC"].isChecked())
         w2._shutdown_resources()
@@ -583,7 +741,6 @@ class AppIntegrationTests(unittest.TestCase):
         w._on_status_changed("<b>err</b>")
         self.assertEqual(w.batt_lbl.text(), "&lt;b&gt;err&lt;/b&gt;")
 
-        # Status updates do not overwrite active battery display
         w._has_battery = True
         w.batt_lbl.setText("L: 80%")
         w._on_status_changed("Disconnected")
@@ -613,7 +770,6 @@ class AppIntegrationTests(unittest.TestCase):
             patch.object(w.mpris, "pause_playing") as mock_pause,
             patch.object(w.mpris, "resume_paused") as mock_resume,
         ):
-            # Both in -> one removed -> both back
             w._on_ear_detection((protocol.EAR_IN_EAR, protocol.EAR_IN_EAR))
             mock_pause.assert_not_called()
             w._on_ear_detection((protocol.EAR_IN_EAR, protocol.EAR_OUT_OF_EAR))
@@ -621,7 +777,6 @@ class AppIntegrationTests(unittest.TestCase):
             w._on_ear_detection((protocol.EAR_IN_EAR, protocol.EAR_IN_EAR))
             mock_resume.assert_called_once()
 
-            # Single-bud wearing: one in case, one removed -> paused; returned -> resumed
             w._last_ears = None
             mock_pause.reset_mock()
             mock_resume.reset_mock()
@@ -631,7 +786,6 @@ class AppIntegrationTests(unittest.TestCase):
             w._on_ear_detection((protocol.EAR_IN_EAR, protocol.EAR_IN_CASE))
             mock_resume.assert_called_once()
 
-            # Initial half-removed packet when _last_ears is None also pauses
             mock_pause.reset_mock()
             w._last_ears = None
             w._on_ear_detection((protocol.EAR_IN_EAR, protocol.EAR_OUT_OF_EAR))
@@ -640,19 +794,22 @@ class AppIntegrationTests(unittest.TestCase):
         w._shutdown_resources()
         w.deleteLater()
 
-    def test_ble_rssi_filter_and_signal_delivery(self) -> None:
-        w = self._new_window()
+    def test_ble_rssi_filter_and_model_detection_fallback(self) -> None:
+        w = self._new_window(product_id=None)
         weak_info = MagicMock()
         weak_info.rssi.return_value = -90
         weak_info.manufacturerData.return_value = b"\x07\x19\x00\x00\x00\x20\x98\x05" + b"\x00" * 19
         w.ble_watcher._on_device(weak_info)
         self.assertEqual(w.batt_lbl.text(), "Battery: Disconnected")
 
+        # Near BLE packet for AirPods 1st Gen (0x2002 -> bytes 0x02, 0x20) updates model & disables modes
         near_info = MagicMock()
         near_info.rssi.return_value = -50
-        near_info.manufacturerData.return_value = b"\x07\x19\x00\x00\x00\x20\x98\x05" + b"\x00" * 19
+        near_info.manufacturerData.return_value = b"\x07\x19\x01\x02\x20\x20\x98\x05" + b"\x00" * 19
         w.ble_watcher._on_device(near_info)
         self.assertEqual(w.batt_lbl.text(), "L: 80% | R: 90% | Case: 50% (BLE)")
+        self.assertEqual(w.device_model_lbl.text(), "Model: AirPods (1st Gen)")
+        self.assertEqual(w.mode_lbl.text(), "Mode: Not supported (AirPods (1st Gen))")
         w._shutdown_resources()
         w.deleteLater()
 

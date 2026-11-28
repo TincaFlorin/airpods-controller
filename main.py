@@ -16,8 +16,8 @@ import re
 import sys
 from pathlib import Path
 
-from PySide6.QtCore import QByteArray, QSettings, QStandardPaths, QTimer
-from PySide6.QtGui import QAction, QActionGroup, QIcon
+from PySide6.QtCore import QByteArray, QRect, QSettings, QSize, QStandardPaths, Qt, QTimer
+from PySide6.QtGui import QAction, QActionGroup, QFont, QFontMetrics, QIcon
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import (
     QApplication,
@@ -26,15 +26,17 @@ from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
+    QLayout,
     QMenu,
     QProgressBar,
     QPushButton,
+    QSizePolicy,
     QSystemTrayIcon,
     QVBoxLayout,
     QWidget,
 )
 
-from bluetooth import BLEBatteryWatcher, L2CAPClient, list_paired_devices
+from bluetooth import BLEBatteryWatcher, L2CAPClient, get_device_product_id, list_paired_devices
 from desktop import (
     MPRISController,
     is_autostart_enabled,
@@ -50,9 +52,13 @@ from protocol import (
     POD_CASE,
     POD_LEFT,
     POD_RIGHT,
+    POD_SINGLE,
     STATUS_CHARGING,
     STATUS_DISCHARGING,
     STATUS_DISCONNECTED,
+    UNKNOWN_AIRPODS_MODEL,
+    AirPodsModel,
+    get_airpods_model,
 )
 
 APP_ID = "io.github.TincaFlorin.AirPodsManager"
@@ -68,6 +74,10 @@ POD_LABELS = {
     POD_LEFT: "Left",
     POD_RIGHT: "Right",
     POD_CASE: "Case",
+}
+ALL_CARD_LABELS = {
+    POD_SINGLE: "Headphones",
+    **POD_LABELS,
 }
 
 PROGRESS_BAR_STYLE_DEFAULT = (
@@ -85,6 +95,112 @@ PROGRESS_BAR_STYLE_LOW = (
     "background: rgba(239,68,68,0.12); height: 8px; } "
     "QProgressBar::chunk { background: #ef4444; border-radius: 3px; }"
 )
+# Style all states explicitly so checked buttons keep identical box geometry, borders, and padding.
+MODE_BUTTON_STYLE = (
+    "QPushButton { border: 1px solid rgba(128,128,128,0.35); border-radius: 4px; "
+    "background-color: rgba(128,128,128,0.12); padding: 4px 10px; } "
+    "QPushButton:hover:!checked { background-color: rgba(128,128,128,0.22); } "
+    "QPushButton:checked { font-weight: bold; border: 1px solid #3b82f6; "
+    "background-color: rgba(59,130,246,0.25); } "
+    "QPushButton:disabled { border-color: rgba(128,128,128,0.20); "
+    "background-color: rgba(128,128,128,0.06); } "
+    "QPushButton:checked:disabled { border-color: rgba(59,130,246,0.45); "
+    "background-color: rgba(59,130,246,0.12); }"
+)
+
+
+class _EqualButtonRowLayout(QHBoxLayout):
+    """Horizontal row layout that sizes every visible button to identical pixel dimensions."""
+
+    def _visible_items(self) -> list:
+        return [
+            item
+            for i in range(self.count())
+            if (item := self.itemAt(i)) is not None and not item.isEmpty()
+        ]
+
+    @staticmethod
+    def _button_required_size(btn: QPushButton) -> QSize:
+        btn.ensurePolished()
+        hint = btn.sizeHint()
+        font = btn.font()
+        if font.bold():
+            return hint
+        # Account for :checked bold text expansion (notably "Transparency") so active buttons never clip.
+        norm_fm = QFontMetrics(font)
+        bold_font = QFont(font)
+        bold_font.setBold(True)
+        bold_fm = QFontMetrics(bold_font)
+        extra_w = max(0, bold_fm.horizontalAdvance(btn.text()) - norm_fm.horizontalAdvance(btn.text()))
+        extra_h = max(0, bold_fm.height() - norm_fm.height())
+        return QSize(hint.width() + extra_w, hint.height() + extra_h)
+
+    def _cell_size(self) -> QSize:
+        max_w = 0
+        max_h = 0
+        for item in self._visible_items():
+            widget = item.widget()
+            if isinstance(widget, QPushButton):
+                req = self._button_required_size(widget)
+                max_w = max(max_w, req.width(), widget.minimumWidth())
+                max_h = max(max_h, req.height(), widget.minimumHeight())
+            else:
+                hint = item.sizeHint()
+                max_w = max(max_w, hint.width())
+                max_h = max(max_h, hint.height())
+        return QSize(max_w, max_h)
+
+    def expandingDirections(self) -> Qt.Orientation:
+        return Qt.Orientation.Horizontal
+
+    def minimumSize(self) -> QSize:
+        items = self._visible_items()
+        if not items:
+            return QSize(0, 0)
+        cell = self._cell_size()
+        sp = max(0, self.spacing())
+        m = self.contentsMargins()
+        n = len(items)
+        return QSize(
+            n * cell.width() + (n - 1) * sp + m.left() + m.right(),
+            cell.height() + m.top() + m.bottom(),
+        )
+
+    def sizeHint(self) -> QSize:
+        return self.minimumSize()
+
+    def maximumSize(self) -> QSize:
+        items = self._visible_items()
+        if not items:
+            return QSize(0, 0)
+        cell = self._cell_size()
+        m = self.contentsMargins()
+        max_w = QLayout.maximumSize(self).width()
+        return QSize(max_w, cell.height() + m.top() + m.bottom())
+
+    def setGeometry(self, rect: QRect) -> None:
+        QLayout.setGeometry(self, rect)
+        items = self._visible_items()
+        n = len(items)
+        if n == 0:
+            return
+        m = self.contentsMargins()
+        inner = rect.adjusted(m.left(), m.top(), -m.right(), -m.bottom())
+        cell = self._cell_size()
+        sp = max(0, self.spacing())
+        if n == 1:
+            items[0].setGeometry(
+                QRect(inner.x(), inner.y(), max(cell.width(), inner.width()), cell.height())
+            )
+            return
+        avail = max(n * cell.width(), inner.width() - (n - 1) * sp)
+        item_w = avail // n
+        # Put any 0..(n-1) remainder pixels into inter-button gaps so button widths stay identical.
+        rem = max(0, inner.width() - n * item_w - (n - 1) * sp)
+        x = inner.x()
+        for idx, item in enumerate(items):
+            item.setGeometry(QRect(x, inner.y(), item_w, cell.height()))
+            x += item_w + sp + (1 if idx < rem else 0)
 
 
 class AirPodsManager(QWidget):
@@ -107,6 +223,8 @@ class AirPodsManager(QWidget):
         self._last_ears: tuple[int, int] | None = None
         self._low_notified: set[int] = set()
         self._quitting = False
+        self._model: AirPodsModel = UNKNOWN_AIRPODS_MODEL
+        self._model_from_bluez = False
         self.default_mac = "04:9D:05:F1:33:3E"  # Fallback MAC if device discovery yields none
 
         self.mpris = MPRISController()
@@ -123,6 +241,7 @@ class AirPodsManager(QWidget):
 
         self.ble_watcher = BLEBatteryWatcher(self)
         self.ble_watcher.battery_received.connect(self._on_ble_battery)
+        self.ble_watcher.model_detected.connect(self._on_ble_model_detected)
 
         self._build_ui()
         self.tray: QSystemTrayIcon | None = None
@@ -133,7 +252,9 @@ class AirPodsManager(QWidget):
 
         self._restore_geometry()
         self.refresh_devices()
+        self._refresh_device_model()
         self._load_saved_mode()
+        self._sync_control_availability()
 
         QTimer.singleShot(0, self.connect_pods)
         QTimer.singleShot(0, self.ble_watcher.start)
@@ -172,10 +293,11 @@ class AirPodsManager(QWidget):
         self.batt_lbl = QLabel("Battery: Disconnected")
         layout.addWidget(self.batt_lbl)
 
+        self._pod_cards: dict[int, QFrame] = {}
         self._pod_bars: dict[int, QProgressBar] = {}
         self._pod_labels: dict[int, QLabel] = {}
         cards_row = QHBoxLayout()
-        for pod_id, title in POD_LABELS.items():
+        for pod_id, title in ALL_CARD_LABELS.items():
             card = QFrame()
             card.setFrameShape(QFrame.Shape.StyledPanel)
             card_layout = QVBoxLayout(card)
@@ -196,22 +318,25 @@ class AirPodsManager(QWidget):
             card_layout.addWidget(val_lbl)
             cards_row.addWidget(card, 1)
 
+            card.setVisible(pod_id != POD_SINGLE)
+            self._pod_cards[pod_id] = card
             self._pod_bars[pod_id] = bar
             self._pod_labels[pod_id] = val_lbl
         layout.addLayout(cards_row)
+
+        self.device_model_lbl = QLabel("Model: AirPods (Unknown Model)")
+        layout.addWidget(self.device_model_lbl)
 
         self.mode_lbl = QLabel("Mode: —")
         layout.addWidget(self.mode_lbl)
 
         self.mode_buttons: dict[str, QPushButton] = {}
-        mode_row = QHBoxLayout()
+        mode_row = _EqualButtonRowLayout()
         for name in MODE_ORDER:
             btn = QPushButton(name)
             btn.setCheckable(True)
-            btn.setStyleSheet(
-                "QPushButton:checked { font-weight: bold; border: 1px solid #3b82f6; "
-                "background-color: rgba(59, 130, 246, 0.25); }"
-            )
+            btn.setStyleSheet(MODE_BUTTON_STYLE)
+            btn.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
             btn.clicked.connect(lambda _, m=name: self._select_mode(m))
             self.mode_buttons[name] = btn
             mode_row.addWidget(btn)
@@ -310,8 +435,13 @@ class AirPodsManager(QWidget):
             return
         mode_text = self._current_mode or "—"
         if self._last_pods:
+            tooltip_pods = (
+                ((POD_SINGLE, "Headphones"),)
+                if self._model.is_single_battery
+                else ((POD_LEFT, "L"), (POD_RIGHT, "R"), (POD_CASE, "Case"))
+            )
             parts = []
-            for pod_id, label in ((POD_LEFT, "L"), (POD_RIGHT, "R"), (POD_CASE, "Case")):
+            for pod_id, label in tooltip_pods:
                 entry = self._last_pods.get(pod_id)
                 if entry and entry[1] != STATUS_DISCONNECTED and entry[0] <= 100:
                     bolt = " ⚡" if entry[1] == STATUS_CHARGING else ""
@@ -370,8 +500,63 @@ class AirPodsManager(QWidget):
                     break
             self.device_combo.setCurrentIndex(target_idx)
 
-        if self._selected_mac().lower() != prev_mac.lower() and not self.l2cap.is_connected():
-            self._load_saved_mode()
+        if self._selected_mac().lower() != prev_mac.lower():
+            self._refresh_device_model()
+            if not self.l2cap.is_connected():
+                self._load_saved_mode()
+
+    def _refresh_device_model(self) -> None:
+        """Identify the AirPods generation for the selected MAC and update UI capabilities."""
+        mac = self._selected_mac()
+        pid = get_device_product_id(mac) if MAC_RE.fullmatch(mac) else None
+        self._model_from_bluez = pid is not None
+        self._model = get_airpods_model(pid)
+        self._sync_control_availability()
+
+    def _on_ble_model_detected(self, model_id: int) -> None:
+        """Use BLE Proximity Pairing model bytes as a fallback when BlueZ Modalias is unavailable."""
+        if not self._model_from_bluez:
+            detected = get_airpods_model(model_id)
+            if detected != self._model:
+                self._model = detected
+                self._sync_control_availability()
+                self._set_active_mode(self._current_mode)
+
+    def _sync_control_availability(self) -> None:
+        """Enable/disable ANC, mode, and feature controls based on connection and AirPods generation."""
+        connected = self.l2cap.is_connected()
+        supported_modes = set(self._model.supported_modes)
+
+        self.device_model_lbl.setText(f"Model: {self._model.name}")
+        for pod_id, card in self._pod_cards.items():
+            card.setVisible((pod_id == POD_SINGLE) == self._model.is_single_battery)
+
+        for name, btn in self.mode_buttons.items():
+            supported = name in supported_modes
+            btn.setEnabled(connected and supported)
+            if not supported:
+                btn.setToolTip(f"Not supported on {self._model.name}")
+            elif not connected:
+                btn.setToolTip("Connect to AirPods to switch listening mode")
+            else:
+                btn.setToolTip(f"Switch to {name}")
+
+        for name, act in self._tray_mode_actions.items():
+            act.setEnabled(connected and (name in supported_modes))
+
+        conv_supported = self._model.supports_conversation_awareness
+        self.conv_chk.setEnabled(connected and conv_supported)
+        if not conv_supported:
+            self.conv_chk.setChecked(False)
+            self.conv_chk.setToolTip(f"Not supported on {self._model.name}")
+        elif not connected:
+            self.conv_chk.setToolTip("Connect to AirPods to toggle Conversation Awareness")
+        else:
+            self.conv_chk.setToolTip("Lower media volume when you start speaking")
+        if self._tray_conv_action is not None:
+            self._tray_conv_action.setEnabled(connected and conv_supported)
+            if not conv_supported:
+                self._tray_conv_action.setChecked(False)
 
     def _selected_mac(self) -> str:
         """Extract the MAC address from the selected combo item or user-edited text."""
@@ -396,6 +581,7 @@ class AirPodsManager(QWidget):
             self._update_tray_tooltip()
             return
         if force and mac.lower() != self.l2cap.target_mac.lower():
+            self._refresh_device_model()
             self._load_saved_mode()
         if force or self.batt_lbl.text() == "Battery: Disconnected":
             self.batt_lbl.setText("Connecting...")
@@ -403,16 +589,19 @@ class AirPodsManager(QWidget):
 
     def _on_l2cap_connected(self) -> None:
         self.ble_watcher.stop()  # L2CAP provides 1% precision, so BLE scanning is not needed
+        self._sync_control_availability()
         self._set_active_mode(self._current_mode)
         if self._pending_cli_mode is not None:
             mode = self._pending_cli_mode
             self._pending_cli_mode = None
-            QTimer.singleShot(500, lambda m=mode: self._select_mode(m))
+            if mode in self._model.supported_modes:
+                QTimer.singleShot(500, lambda m=mode: self._select_mode(m))
 
     def _on_l2cap_disconnected(self) -> None:
         self._has_battery = False
         self._last_ears = None
         self.mpris.clear()
+        self._sync_control_availability()
         self._set_active_mode(self._current_mode)
         self.ble_watcher.start()
 
@@ -425,8 +614,21 @@ class AirPodsManager(QWidget):
         if not self.l2cap.is_connected():
             self._update_battery(pods, is_ble=True)
 
+    def _reset_battery_state(self) -> None:
+        self._has_battery = False
+        self._last_case = None
+        self._last_pods = {}
+        self._low_notified.clear()
+        self.batt_lbl.setText("Battery: Disconnected")
+        for pod_id, bar in self._pod_bars.items():
+            bar.setValue(0)
+            bar.setStyleSheet(PROGRESS_BAR_STYLE_DEFAULT)
+            self._pod_labels[pod_id].setText("—")
+
     def _on_device_selected(self, _index: int = -1) -> None:
-        """Reload the last known mode for the selected device and reconnect."""
+        """Reload the model capabilities and last known mode for the selected device, then reconnect."""
+        self._reset_battery_state()
+        self._refresh_device_model()
         self._load_saved_mode()
         self.connect_pods(force=True)
 
@@ -453,7 +655,8 @@ class AirPodsManager(QWidget):
 
     def _select_mode(self, mode: str) -> None:
         """Send an ANC/listening-mode packet and update the active mode indicator."""
-        if mode not in MODE_PACKETS:
+        if mode not in MODE_PACKETS or mode not in self._model.supported_modes:
+            self._set_active_mode(self._current_mode)
             return
         if self.l2cap.send_packet(MODE_PACKETS[mode]):
             self._set_active_mode(mode, persist=True)
@@ -462,33 +665,50 @@ class AirPodsManager(QWidget):
             self._set_active_mode(self._current_mode)
 
     def cycle_mode(self) -> None:
-        """Switch to the next listening mode in `MODE_ORDER`."""
-        if self._current_mode in MODE_ORDER:
-            next_idx = (MODE_ORDER.index(self._current_mode) + 1) % len(MODE_ORDER)
+        """Switch to the next supported listening mode for the active AirPods generation."""
+        supported = [m for m in MODE_ORDER if m in self._model.supported_modes]
+        if not supported:
+            return
+        if self._current_mode in supported:
+            next_idx = (supported.index(self._current_mode) + 1) % len(supported)
         else:
             next_idx = 0
-        self._select_mode(MODE_ORDER[next_idx])
+        self._select_mode(supported[next_idx])
 
     def _set_active_mode(self, mode: str | None, persist: bool = False) -> None:
         """Highlight the active listening-mode button, tray item, and mode label."""
-        self._current_mode = mode
-        if mode is None:
+        if not self._model.supported_modes:
+            self._current_mode = None
+            self.mode_lbl.setText(f"Mode: Not supported ({self._model.name})")
+            for btn in self.mode_buttons.values():
+                btn.setChecked(False)
+            for act in self._tray_mode_actions.values():
+                act.setChecked(False)
+            self._update_tray_tooltip()
+            return
+
+        effective_mode = mode if mode in self._model.supported_modes else None
+        self._current_mode = effective_mode
+        if effective_mode is None:
             self.mode_lbl.setText("Mode: —")
         elif not self.l2cap.is_connected():
-            self.mode_lbl.setText(f"Mode: {mode} (Last known)")
+            self.mode_lbl.setText(f"Mode: {effective_mode} (Last known)")
         else:
-            self.mode_lbl.setText(f"Mode: {mode}")
+            self.mode_lbl.setText(f"Mode: {effective_mode}")
 
         for name, btn in self.mode_buttons.items():
-            btn.setChecked(name == mode)
+            btn.setChecked(name == effective_mode)
         for name, act in self._tray_mode_actions.items():
-            act.setChecked(name == mode)
+            act.setChecked(name == effective_mode)
 
-        if persist and mode is not None:
-            self._save_mode(mode)
+        if persist and effective_mode is not None:
+            self._save_mode(effective_mode)
         self._update_tray_tooltip()
 
     def _toggle_conversation_awareness(self, checked: bool) -> None:
+        if not self._model.supports_conversation_awareness:
+            self._sync_conversation_awareness(False)
+            return
         if self.l2cap.send_packet(CONVERSATION_PACKETS[bool(checked)]):
             self._sync_conversation_awareness(bool(checked))
         else:
@@ -538,8 +758,11 @@ class AirPodsManager(QWidget):
             return f'{name}: <span style="color: #22c55e;">{level}% ⚡</span>'
         return f"{name}: {level}%"
 
+    def _active_pod_labels(self) -> dict[int, str]:
+        return {POD_SINGLE: "Headphones"} if self._model.is_single_battery else POD_LABELS
+
     def _update_pod_cards(self, pods: dict[int, tuple[int, int]]) -> None:
-        for pod_id in POD_LABELS:
+        for pod_id in self._active_pod_labels():
             entry = pods.get(pod_id)
             bar = self._pod_bars[pod_id]
             lbl = self._pod_labels[pod_id]
@@ -566,7 +789,7 @@ class AirPodsManager(QWidget):
 
     def _check_low_battery(self, pods: dict[int, tuple[int, int]]) -> None:
         """Notify once per pod when discharging at or below `LOW_BATTERY_THRESHOLD`."""
-        for pod_id, name in POD_LABELS.items():
+        for pod_id, name in self._active_pod_labels().items():
             entry = pods.get(pod_id)
             if entry is None:
                 continue
@@ -588,30 +811,36 @@ class AirPodsManager(QWidget):
             send_desktop_notification(title, body)
 
     def _update_battery(self, pods: dict[int, tuple[int, int]], is_ble: bool = False) -> None:
-        """Render battery levels for Left, Right, and Case, caching the last known Case level."""
+        """Render battery levels for Left/Right/Case or single-unit AirPods Max."""
         self._has_battery = True
         self._last_battery_is_ble = is_ble
-        case_entry = pods.get(POD_CASE)
-        if case_entry is not None and case_entry[1] != STATUS_DISCONNECTED and case_entry[0] <= 100:
-            self._last_case = case_entry
-        elif self._last_case is not None:
-            # The case has no Bluetooth radio of its own; keep its last known level when buds are removed.
-            case_entry = (self._last_case[0], STATUS_DISCHARGING)
-
-        resolved_pods = {
-            POD_LEFT: pods.get(POD_LEFT),
-            POD_RIGHT: pods.get(POD_RIGHT),
-            POD_CASE: case_entry,
-        }
-        self._last_pods = {k: v for k, v in resolved_pods.items() if v is not None}
-
-        parts = [
-            self._format_pod_status("L", resolved_pods[POD_LEFT]),
-            self._format_pod_status("R", resolved_pods[POD_RIGHT]),
-            self._format_pod_status("Case", resolved_pods[POD_CASE]),
-        ]
         suffix = " (BLE)" if is_ble else ""
-        self.batt_lbl.setText(" | ".join(parts) + suffix)
+
+        if self._model.is_single_battery:
+            single_entry = pods.get(POD_SINGLE) or pods.get(POD_RIGHT) or pods.get(POD_LEFT)
+            self._last_pods = {POD_SINGLE: single_entry} if single_entry is not None else {}
+            self.batt_lbl.setText(self._format_pod_status("Headphones", single_entry) + suffix)
+        else:
+            case_entry = pods.get(POD_CASE)
+            if case_entry is not None and case_entry[1] != STATUS_DISCONNECTED and case_entry[0] <= 100:
+                self._last_case = case_entry
+            elif self._last_case is not None:
+                # The case has no Bluetooth radio of its own; keep its last known level when buds are removed.
+                case_entry = (self._last_case[0], STATUS_DISCHARGING)
+
+            resolved_pods = {
+                POD_LEFT: pods.get(POD_LEFT),
+                POD_RIGHT: pods.get(POD_RIGHT),
+                POD_CASE: case_entry,
+            }
+            self._last_pods = {k: v for k, v in resolved_pods.items() if v is not None}
+            parts = [
+                self._format_pod_status("L", resolved_pods[POD_LEFT]),
+                self._format_pod_status("R", resolved_pods[POD_RIGHT]),
+                self._format_pod_status("Case", resolved_pods[POD_CASE]),
+            ]
+            self.batt_lbl.setText(" | ".join(parts) + suffix)
+
         self._update_pod_cards(self._last_pods)
         self._check_low_battery(self._last_pods)
         self._update_tray_tooltip()
