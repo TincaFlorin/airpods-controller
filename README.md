@@ -14,14 +14,14 @@ A lightweight PySide6 (Qt6) desktop utility for Linux/KDE to manage AirPods Nois
 
 - Linux with BlueZ (`bluetoothctl`)
 - Python 3
-- `PySide6` (see `requirements.txt`)
+- `PySide6`
 
 ## Setup & Usage
 
 ```bash
 python3 -m venv airpods_venv
 source airpods_venv/bin/activate
-pip install -r requirements.txt
+pip install PySide6
 python3 airpods_manager.py
 ```
 
