@@ -30,6 +30,7 @@ class AirPodsManager(QWidget):
         self.notifier = None
         self._connecting = False
         self._has_battery = False
+        self._last_case: tuple[int, int] | None = None
         self.retry_timer = QTimer(self)
         self.retry_timer.setInterval(3000)
         self.retry_timer.timeout.connect(self.connect_pods)
@@ -250,10 +251,17 @@ class AirPodsManager(QWidget):
 
     def _update_battery(self, pods: dict[int, tuple[int, int]], is_ble: bool = False):
         self._has_battery = True
+        case_entry = pods.get(8)
+        if case_entry is not None and case_entry[1] != 4 and case_entry[0] <= 100:
+            self._last_case = case_entry
+        elif self._last_case is not None:
+            # The case has no Bluetooth radio of its own; keep its last known level when buds are removed.
+            case_entry = (self._last_case[0], 2)
+
         parts = [
             self._format_pod_status("L", pods.get(2)),
             self._format_pod_status("R", pods.get(4)),
-            self._format_pod_status("Case", pods.get(8)),
+            self._format_pod_status("Case", case_entry),
         ]
         suffix = " (BLE)" if is_ble else ""
         self.batt_lbl.setText(" | ".join(parts) + suffix)
