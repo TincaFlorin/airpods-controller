@@ -36,6 +36,15 @@ AAP_PSM = 0x1001
 APPLE_MANUFACTURER_ID = 0x004C
 BLE_PROXIMITY_PREFIX = b"\x07\x19"
 BATTERY_PACKET_HEADER = b"\x04\x00\x04\x00\x04\x00"
+MODE_PACKET_HEADER = b"\x04\x00\x04\x00\x09\x00\x0d"
+
+# Listening mode byte values in AAP 0x09 0x00 0x0D packets
+MODE_NAMES = {
+    1: "Off",
+    2: "ANC",
+    3: "Transparency",
+    4: "Adaptive",
+}
 
 # Pod identifiers used in AAP battery packets (0x02 = Right, 0x04 = Left, 0x08 = Case)
 POD_RIGHT = 2
@@ -144,6 +153,13 @@ def _parse_aap_battery(data: bytes) -> dict[int, tuple[int, int]] | None:
     return {data[i]: (data[i + 2], data[i + 3]) for i in range(7, len(data) - 4, 5)}
 
 
+def _parse_aap_mode(data: bytes) -> str | None:
+    """Parse an L2CAP AAP listening-mode notification packet into a mode name."""
+    if not data.startswith(MODE_PACKET_HEADER) or len(data) < 8:
+        return None
+    return MODE_NAMES.get(data[7])
+
+
 class AirPodsManager(QWidget):
     """Main window for connecting to AirPods, switching listening modes, and showing battery."""
 
@@ -224,10 +240,20 @@ class AirPodsManager(QWidget):
         self.batt_lbl = QLabel("Battery: Disconnected")
         layout.addWidget(self.batt_lbl)
 
+        self.mode_lbl = QLabel("Mode: —")
+        layout.addWidget(self.mode_lbl)
+
+        self.mode_buttons: dict[str, QPushButton] = {}
         mode_row = QHBoxLayout()
         for name in self.MODES:
             btn = QPushButton(name)
-            btn.clicked.connect(lambda _, m=name: self.send_pkt(self.MODES[m]))
+            btn.setCheckable(True)
+            btn.setStyleSheet(
+                "QPushButton:checked { font-weight: bold; border: 1px solid #3b82f6; "
+                "background-color: rgba(59, 130, 246, 0.25); }"
+            )
+            btn.clicked.connect(lambda _, m=name: self._select_mode(m))
+            self.mode_buttons[name] = btn
             mode_row.addWidget(btn)
         layout.addLayout(mode_row)
 
@@ -330,6 +356,7 @@ class AirPodsManager(QWidget):
     def _handle_disconnect(self) -> None:
         """Tear down the dead socket and resume BLE scanning + L2CAP retries."""
         self._cleanup_socket()
+        self._set_active_mode(None)
         self._schedule_reconnect("Disconnected — waiting for AirPods...")
 
     def _schedule_reconnect(self, status_text: str) -> None:
@@ -373,6 +400,21 @@ class AirPodsManager(QWidget):
         pods = _parse_ble_battery(raw)
         if pods is not None:
             self._update_battery(pods, is_ble=True)
+
+    def _select_mode(self, mode: str) -> None:
+        """Send an ANC/listening-mode packet and update the active mode indicator."""
+        self.send_pkt(self.MODES[mode])
+        if self.sock is not None:
+            self._set_active_mode(mode)
+        else:
+            # Keep button state in sync if clicked while disconnected
+            self._set_active_mode(None)
+
+    def _set_active_mode(self, mode: str | None) -> None:
+        """Highlight the active listening-mode button and update the mode label."""
+        self.mode_lbl.setText(f"Mode: {mode}" if mode else "Mode: —")
+        for name, btn in self.mode_buttons.items():
+            btn.setChecked(name == mode)
 
     def send_pkt(self, raw: bytes) -> None:
         """Send a raw AAP packet over the active L2CAP socket."""
@@ -430,6 +472,10 @@ class AirPodsManager(QWidget):
         pods = _parse_aap_battery(data)
         if pods is not None:
             self._update_battery(pods, is_ble=False)
+
+        mode = _parse_aap_mode(data)
+        if mode is not None:
+            self._set_active_mode(mode)
 
 
 def _activate_existing_window(window: AirPodsManager, server: QLocalServer) -> None:
