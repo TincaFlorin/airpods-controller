@@ -14,7 +14,7 @@ import threading
 from pathlib import Path
 
 from PySide6.QtBluetooth import QBluetoothDeviceDiscoveryAgent, QBluetoothDeviceInfo
-from PySide6.QtCore import QSocketNotifier, QStandardPaths, QTimer, Signal
+from PySide6.QtCore import QSettings, QSocketNotifier, QStandardPaths, QTimer, Signal
 from PySide6.QtDBus import QDBusConnection, QDBusMessage
 from PySide6.QtGui import QIcon
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
@@ -37,6 +37,8 @@ APPLE_MANUFACTURER_ID = 0x004C
 BLE_PROXIMITY_PREFIX = b"\x07\x19"
 BATTERY_PACKET_HEADER = b"\x04\x00\x04\x00\x04\x00"
 MODE_PACKET_HEADER = b"\x04\x00\x04\x00\x09\x00\x0d"
+HANDSHAKE_ACK_HEADER = b"\x01\x00\x04\x00"
+FEATURES_ACK_HEADER = b"\x04\x00\x04\x00\x2b\x00"
 
 # Listening mode byte values in AAP 0x09 0x00 0x0D packets
 MODE_NAMES = {
@@ -62,6 +64,7 @@ RETRY_INTERVAL_MS = 3000
 BLE_SCAN_TIMEOUT_MS = 5000
 BLE_RESTART_DELAY_MS = 2000
 SINGLE_INSTANCE_TIMEOUT_MS = 200
+HANDSHAKE_FALLBACK_MS = 400
 
 MAC_RE = re.compile(r"([0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5})")
 BLUETOOTHCTL_LINE_RE = re.compile(r"^Device\s+([0-9A-Fa-f:]{17})\s+(.+)$")
@@ -169,6 +172,7 @@ class AirPodsManager(QWidget):
 
     # AAP control packets sent over L2CAP (PSM 0x1001)
     HANDSHAKE = b"\x00\x00\x04\x00\x01\x00\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+    SET_FEATURES = b"\x04\x00\x04\x00\x4d\x00\xff\x00\x00\x00\x00\x00\x00\x00"
     NOTIFY_REQ = b"\x04\x00\x04\x00\x0f\x00\xff\xff\xff\xff"  # Subscribe to battery/status updates
     MODES = {
         # "Off": b"\x04\x00\x04\x00\x09\x00\x0d\x01\x00\x00\x00",
@@ -185,16 +189,24 @@ class AirPodsManager(QWidget):
         self.setWindowIcon(icon)
         self.setWindowTitle("AirPods KDE Controller")
 
+        self.settings = QSettings("AirPods KDE Controller", "AirPods Manager")
         self.sock: socket.socket | None = None
         self.notifier: QSocketNotifier | None = None
         self._connecting = False
         self._has_battery = False
         self._last_case: tuple[int, int] | None = None
+        self._current_mode: str | None = None
+        self._features_sent = False
+        self._notify_sent = False
         self.default_mac = "04:9D:05:F1:33:3E"  # Fallback MAC if bluetoothctl yields none
 
         self.retry_timer = QTimer(self)
         self.retry_timer.setInterval(RETRY_INTERVAL_MS)
         self.retry_timer.timeout.connect(self.connect_pods)
+
+        self._handshake_timer = QTimer(self)
+        self._handshake_timer.setSingleShot(True)
+        self._handshake_timer.timeout.connect(self._ensure_notify_req)
 
         self.connected_signal.connect(self._on_connected)
         self.connect_failed_signal.connect(self._on_connect_failed)
@@ -203,6 +215,7 @@ class AirPodsManager(QWidget):
         self._build_ui()
 
         self.refresh_devices()
+        self._load_saved_mode()
         QTimer.singleShot(0, self.connect_pods)
         QTimer.singleShot(0, self._start_ble_scan)
 
@@ -222,7 +235,7 @@ class AirPodsManager(QWidget):
         self.device_combo = QComboBox()
         self.device_combo.setEditable(True)
         self.device_combo.setMinimumWidth(240)
-        self.device_combo.activated.connect(lambda _: self.connect_pods(force=True))
+        self.device_combo.activated.connect(self._on_device_selected)
 
         btn_refresh = QPushButton("↻")
         btn_refresh.setToolTip("Refresh Bluetooth devices")
@@ -329,20 +342,41 @@ class AirPodsManager(QWidget):
             self.connect_failed_signal.emit(str(exc))
 
     def _on_connected(self, sock: socket.socket) -> None:
-        """Attach QSocketNotifier and send the AAP handshake + battery notification request."""
+        """Attach QSocketNotifier and start the AAP handshake sequence."""
         self._connecting = False
         self._stop_ble_scan()  # L2CAP gives exact 1% battery, so BLE polling is no longer needed
         self._cleanup_socket()
 
         self.sock = sock
+        self._features_sent = False
+        self._notify_sent = False
         # Integrate the raw Bluetooth socket into Qt's event loop without a reader thread
         self.notifier = QSocketNotifier(self.sock.fileno(), QSocketNotifier.Type.Read, self)
         self.notifier.activated.connect(self.on_data)
 
         if not self._has_battery:
             self.batt_lbl.setText("Connected — awaiting battery...")
+        self._set_active_mode(self._current_mode)
         self.send_pkt(self.HANDSHAKE)
-        self.send_pkt(self.NOTIFY_REQ)
+        if self.sock is not None:
+            self._handshake_timer.start(HANDSHAKE_FALLBACK_MS)
+
+    def _send_features_and_wait(self) -> None:
+        """Send SET_FEATURES once after HANDSHAKE_ACK."""
+        if not self._features_sent:
+            self._features_sent = True
+            self.send_pkt(self.SET_FEATURES)
+
+    def _ensure_notify_req(self) -> None:
+        """Send SET_FEATURES (if needed) and NOTIFY_REQ over the active L2CAP socket."""
+        if self.sock is None:
+            return
+        self._handshake_timer.stop()
+        if not self._features_sent:
+            self._send_features_and_wait()
+        if self.sock is not None and not self._notify_sent:
+            self._notify_sent = True
+            self.send_pkt(self.NOTIFY_REQ)
 
     def _on_connect_failed(self, err: str) -> None:
         """Show a friendly status when L2CAP cannot reach the AirPods and retry."""
@@ -356,7 +390,7 @@ class AirPodsManager(QWidget):
     def _handle_disconnect(self) -> None:
         """Tear down the dead socket and resume BLE scanning + L2CAP retries."""
         self._cleanup_socket()
-        self._set_active_mode(None)
+        self._set_active_mode(self._current_mode)
         self._schedule_reconnect("Disconnected — waiting for AirPods...")
 
     def _schedule_reconnect(self, status_text: str) -> None:
@@ -367,6 +401,7 @@ class AirPodsManager(QWidget):
 
     def _cleanup_socket(self) -> None:
         """Disable the socket notifier and close the L2CAP socket if open."""
+        self._handshake_timer.stop()
         # Disable and schedule deletion of QSocketNotifier before closing the underlying fd
         if self.notifier is not None:
             self.notifier.setEnabled(False)
@@ -401,20 +436,51 @@ class AirPodsManager(QWidget):
         if pods is not None:
             self._update_battery(pods, is_ble=True)
 
+    def _on_device_selected(self, _index: int = -1) -> None:
+        """Reload the last known mode for the selected device and reconnect."""
+        self._load_saved_mode()
+        self.connect_pods(force=True)
+
+    @staticmethod
+    def _mode_settings_key(mac: str) -> str:
+        return f"modes/{mac.upper().replace(':', '_')}"
+
+    def _load_saved_mode(self) -> None:
+        """Restore the last known listening mode for the selected device MAC."""
+        mac = self._selected_mac()
+        saved = self.settings.value(self._mode_settings_key(mac)) if mac else None
+        mode = saved if isinstance(saved, str) and saved in MODE_NAMES.values() else None
+        self._set_active_mode(mode)
+
+    def _save_mode(self, mode: str) -> None:
+        """Persist the active listening mode for the currently selected device MAC."""
+        mac = self._selected_mac()
+        if mac:
+            self.settings.setValue(self._mode_settings_key(mac), mode)
+            self.settings.sync()
+
     def _select_mode(self, mode: str) -> None:
         """Send an ANC/listening-mode packet and update the active mode indicator."""
         self.send_pkt(self.MODES[mode])
         if self.sock is not None:
-            self._set_active_mode(mode)
+            self._set_active_mode(mode, persist=True)
         else:
-            # Keep button state in sync if clicked while disconnected
-            self._set_active_mode(None)
+            # Keep button state synced with the last known mode when disconnected
+            self._set_active_mode(self._current_mode)
 
-    def _set_active_mode(self, mode: str | None) -> None:
+    def _set_active_mode(self, mode: str | None, persist: bool = False) -> None:
         """Highlight the active listening-mode button and update the mode label."""
-        self.mode_lbl.setText(f"Mode: {mode}" if mode else "Mode: —")
+        self._current_mode = mode
+        if mode is None:
+            self.mode_lbl.setText("Mode: —")
+        elif self.sock is None:
+            self.mode_lbl.setText(f"Mode: {mode} (Last known)")
+        else:
+            self.mode_lbl.setText(f"Mode: {mode}")
         for name, btn in self.mode_buttons.items():
             btn.setChecked(name == mode)
+        if persist and mode is not None:
+            self._save_mode(mode)
 
     def send_pkt(self, raw: bytes) -> None:
         """Send a raw AAP packet over the active L2CAP socket."""
@@ -469,13 +535,20 @@ class AirPodsManager(QWidget):
             self._handle_disconnect()
             return
 
+        if data.startswith(HANDSHAKE_ACK_HEADER):
+            self._send_features_and_wait()
+            return
+        if data.startswith(FEATURES_ACK_HEADER):
+            self._ensure_notify_req()
+            return
+
         pods = _parse_aap_battery(data)
         if pods is not None:
             self._update_battery(pods, is_ble=False)
 
         mode = _parse_aap_mode(data)
         if mode is not None:
-            self._set_active_mode(mode)
+            self._set_active_mode(mode, persist=True)
 
 
 def _activate_existing_window(window: AirPodsManager, server: QLocalServer) -> None:
