@@ -1,8 +1,9 @@
-import re, sys, socket, subprocess, threading
+import os, re, sys, socket, subprocess, threading
 from PySide6.QtWidgets import QApplication, QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QComboBox
 from PySide6.QtCore import QSocketNotifier, QTimer, Signal
 from PySide6.QtGui import QIcon
 from PySide6.QtBluetooth import QBluetoothDeviceDiscoveryAgent, QBluetoothDeviceInfo
+from PySide6.QtNetwork import QLocalServer, QLocalSocket
 
 # Inside AirPodsManager.__init__():
 
@@ -280,7 +281,38 @@ class AirPodsManager(QWidget):
             pods = {data[i]: (data[i + 2], data[i + 3]) for i in range(7, len(data) - 4, 5)}
             self._update_battery(pods, is_ble=False)
 
-app = QApplication(sys.argv)
-w = AirPodsManager()
-w.show()
-sys.exit(app.exec())
+def _activate_existing_window(window: AirPodsManager, server: QLocalServer) -> None:
+    """Drain pending local-socket pings and bring the existing window to the front."""
+    while server.hasPendingConnections():
+        conn = server.nextPendingConnection()
+        if conn is not None:
+            conn.close()
+    window.showNormal()
+    window.raise_()
+    window.activateWindow()
+
+
+def main() -> int:
+    app = QApplication(sys.argv)
+    server_name = f"airpods-kde-controller-{os.getuid()}"
+
+    probe = QLocalSocket()
+    probe.connectToServer(server_name)
+    if probe.waitForConnected(200):
+        probe.disconnectFromServer()
+        return 0
+
+    QLocalServer.removeServer(server_name)
+    server = QLocalServer(app)
+    if not server.listen(server_name):
+        return 0
+
+    w = AirPodsManager()
+    server.newConnection.connect(lambda: _activate_existing_window(w, server))
+    app.aboutToQuit.connect(server.close)
+    w.show()
+    return app.exec()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
