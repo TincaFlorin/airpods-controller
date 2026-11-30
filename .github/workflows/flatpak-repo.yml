@@ -105,7 +105,6 @@ jobs:
     runs-on: ubuntu-24.04
     env:
       GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
-      GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
     steps:
       - name: Install Flatpak & OSTree tools
         run: |
@@ -137,9 +136,9 @@ jobs:
           ostree init --mode=archive --repo=pages-repo
           for src in repo-x86_64 repo-aarch64; do
             mkdir -p "$src/refs/remotes"
-            REFS=$(ostree refs --repo="$src")
-            if [ -n "$REFS" ]; then
-              ostree pull-local --repo=pages-repo "$src" $REFS
+            mapfile -t REFS < <(ostree refs --repo="$src")
+            if [ "${#REFS[@]}" -gt 0 ]; then
+              ostree pull-local --repo=pages-repo "$src" "${REFS[@]}"
             fi
           done
 

@@ -8,6 +8,8 @@ unit-tested independently.
 from dataclasses import dataclass
 import re
 
+APP_VERSION = "0.1.1"
+
 # Bluetooth Classic L2CAP Protocol/Service Multiplexer (PSM) for Apple Accessory Protocol
 AAP_PSM = 0x1001
 
@@ -168,8 +170,13 @@ def parse_aap_battery(data: bytes) -> dict[int, tuple[int, int]] | None:
     """Parse an L2CAP AAP battery notification packet into pod battery entries."""
     if not data.startswith(BATTERY_PACKET_HEADER) or len(data) < 12:
         return None
+    count = data[6]
+    if count == 0:
+        return None
     # Starting at byte 7, each pod occupies a 5-byte record: [pod_id, ?, level, status, ?]
-    return {data[i]: (data[i + 2], data[i + 3]) for i in range(7, len(data) - 4, 5)}
+    limit = min(len(data) - 4, 7 + count * 5)
+    pods = {data[i]: (data[i + 2], data[i + 3]) for i in range(7, limit, 5)}
+    return pods or None
 
 
 def parse_aap_mode(data: bytes) -> str | None:

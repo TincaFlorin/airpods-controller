@@ -23,12 +23,12 @@ install_app() {
 Type=Application
 Name=AirPods Controller
 Comment=Control AirPods ANC modes and view battery
-Exec="$VENV_PY" "$APP_DIR/main.py"
+Exec="$VENV_PY" "$APP_DIR/src/main.py"
 Path=$APP_DIR
 Icon=$APP_DIR/airpods.svg
 Terminal=false
 Categories=Utility;AudioVideo;
-StartupWMClass=airpods
+StartupWMClass=io.github.TincaFlorin.airpods-controller
 EOF
 
     chmod +x "$DESKTOP_FILE"
@@ -44,7 +44,7 @@ uninstall_app() {
         "$CONFIG_HOME/autostart/airpods-manager.desktop"
     update-desktop-database "$DESKTOP_DIR" 2>/dev/null || true
 
-    rm -rf "$VENV_DIR" "$APP_DIR/__pycache__"
+    rm -rf "$VENV_DIR" "$APP_DIR/__pycache__" "$APP_DIR/src/__pycache__"
     rm -rf \
         "$CONFIG_HOME/AirPods Controller" \
         "$DATA_HOME/AirPods Controller" \

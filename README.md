@@ -55,6 +55,9 @@ flatpak run io.github.TincaFlorin.airpods-controller --mode anc
 
 # Start minimized in the system tray
 flatpak run io.github.TincaFlorin.airpods-controller --tray
+
+# Print application version
+flatpak run io.github.TincaFlorin.airpods-controller --version
 ```
 
 Or use the standalone terminal command (`airpods-cli`) without opening the window:
@@ -69,11 +72,12 @@ flatpak run --command=airpods-cli io.github.TincaFlorin.airpods-controller watch
 ```
 
 <details>
-<summary>CLI options (<code>--mac</code>, <code>--timeout</code>, <code>--json</code>)</summary>
+<summary>CLI options (<code>--mac</code>, <code>--timeout</code>, <code>--json</code>, <code>--version</code>)</summary>
 
 - `-m MAC`, `--mac MAC` — Target a specific Bluetooth MAC address (defaults to your first paired AirPods).
 - `-t SECONDS`, `--timeout SECONDS` — Connection/response timeout in seconds (default: `5.0`).
 - `--json` — Print machine-readable JSON (or newline-delimited JSON for `watch`).
+- `-v`, `--version` — Print the application version (`0.1.1`) and exit.
 
 </details>
 
@@ -87,7 +91,7 @@ Requires Python 3, `PySide6`, and BlueZ (`bluetoothctl`).
 python3 -m venv airpods_venv
 source airpods_venv/bin/activate
 pip install PySide6
-python3 main.py
+python3 src/main.py
 ```
 
 To add or remove an application menu launcher for the source install:

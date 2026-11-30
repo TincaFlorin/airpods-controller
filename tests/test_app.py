@@ -6,11 +6,16 @@ import io
 import json
 import os
 import socket
+import sys
 import tempfile
 import unittest
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from unittest.mock import MagicMock, patch
+
+_SRC_DIR = str(Path(__file__).resolve().parent.parent / "src")
+if _SRC_DIR not in sys.path:
+    sys.path.insert(0, _SRC_DIR)
 
 from PySide6.QtCore import QEvent, QSettings, QTimer
 from PySide6.QtDBus import QDBusMessage, QDBusVariant
@@ -105,7 +110,15 @@ class ProtocolTests(unittest.TestCase):
             },
         )
         self.assertIsNone(protocol.parse_aap_battery(b"\x04\x00\x04\x00\x04\x00\x01"))
+        self.assertIsNone(protocol.parse_aap_battery(b"\x04\x00\x04\x00\x04\x00\x00\x04\x00\x50\x02\x00"))
         self.assertIsNone(protocol.parse_aap_battery(b"\x00" * 15))
+
+        # Trailing bytes beyond the declared pod count (byte 6) are ignored
+        with_trailing = b"\x04\x00\x04\x00\x04\x00\x01\x04\x00\x50\x02\x00\x02\x00\x5a\x01\x00"
+        self.assertEqual(
+            protocol.parse_aap_battery(with_trailing),
+            {protocol.POD_LEFT: (80, protocol.STATUS_DISCHARGING)},
+        )
 
     def test_parse_ble_battery_flipped_unflipped_and_invalid(self) -> None:
         self.assertIsNone(protocol.parse_ble_battery(b"\x07\x19" + b"\x00" * 10))
@@ -348,6 +361,17 @@ class BluetoothTests(unittest.TestCase):
         self.assertEqual(s_dev.recv(1024), protocol.SET_FEATURES_PACKET)
         self.assertEqual(s_dev.recv(1024), protocol.NOTIFY_REQ_PACKET)
 
+        # Multi-packet drain reads queued handshake ACK + mode notification in one _on_data call
+        modes_seen: list[str] = []
+        client.mode_received.connect(modes_seen.append)
+        client._features_sent = False
+        s_dev.send(protocol.HANDSHAKE_ACK_HEADER + b"\x00")
+        s_dev.send(protocol.MODE_PACKETS["ANC"])
+        client._on_data()
+        self.assertEqual(modes_seen, ["ANC"])
+        self.assertEqual(s_dev.recv(1024), protocol.SET_FEATURES_PACKET)
+        client._handshake_timer.stop()
+
         # BlockingIOError on empty non-blocking recv does not disconnect
         client._on_data()
         self.assertTrue(client.is_connected())
@@ -358,11 +382,15 @@ class BluetoothTests(unittest.TestCase):
         self.assertFalse(client.is_connected())
         self.assertEqual(len(disconnected), 1)
 
-        # send_packet OSError triggers disconnect
+        # send_packet BlockingIOError returns False without disconnecting; other OSError disconnects
         fake_sock = MagicMock()
         fake_sock.fileno.return_value = 0
-        fake_sock.send.side_effect = OSError("broken pipe")
+        fake_sock.send.side_effect = BlockingIOError("would block")
         client.sock = fake_sock
+        self.assertFalse(client.send_packet(b"\x01"))
+        self.assertTrue(client.is_connected())
+
+        fake_sock.send.side_effect = OSError("broken pipe")
         self.assertFalse(client.send_packet(b"\x01"))
         self.assertFalse(client.is_connected())
 
@@ -461,9 +489,16 @@ class DesktopTests(unittest.TestCase):
         self.assertFalse(desktop.set_flatpak_autostart_enabled(False, bus=bus))
 
     def test_send_desktop_notification(self) -> None:
+        import threading
+
+        reaped = threading.Event()
         with patch("desktop.subprocess.Popen") as mock_popen:
-            self.assertTrue(desktop.send_desktop_notification("Title", "Body"))
+            mock_popen.return_value.wait.side_effect = reaped.set
+            self.assertTrue(desktop.send_desktop_notification("--leading-dash", "Body"))
             mock_popen.assert_called_once()
+            cmd = mock_popen.call_args[0][0]
+            self.assertEqual(cmd[-3:], ["--", "--leading-dash", "Body"])
+            self.assertTrue(reaped.wait(timeout=1.0))
         with patch("desktop.subprocess.Popen", side_effect=OSError("missing notify-send")):
             self.assertFalse(desktop.send_desktop_notification("Title", "Body"))
 
@@ -668,11 +703,22 @@ class AppIntegrationTests(unittest.TestCase):
                 main._single_instance_socket_path(),
                 f"/run/user/1000/airpods-controller-{os.getuid()}",
             )
-        with patch("main.QStandardPaths.writableLocation", return_value=""):
-            self.assertEqual(
-                main._single_instance_socket_path(),
-                f"airpods-controller-{os.getuid()}",
-            )
+        fallback_cache = os.path.join(self._tmp.name, "cache-ipc")
+        with patch("main.QStandardPaths.writableLocation", side_effect=["", fallback_cache]):
+            sock_path = main._single_instance_socket_path()
+        self.assertEqual(
+            sock_path,
+            os.path.join(fallback_cache, "ipc", f"airpods-controller-{os.getuid()}"),
+        )
+        self.assertEqual(os.stat(os.path.dirname(sock_path)).st_mode & 0o777, 0o700)
+
+        # --version reports APP_VERSION cleanly on both GUI and CLI parsers
+        for parser_fn in (lambda: main._parse_args(["--version"]), lambda: cli.build_parser().parse_args(["--version"])):
+            ver_out = io.StringIO()
+            with contextlib.redirect_stdout(ver_out), self.assertRaises(SystemExit) as cm:
+                parser_fn()
+            self.assertEqual(cm.exception.code, 0)
+            self.assertIn(protocol.APP_VERSION, ver_out.getvalue())
 
     def test_device_selection_and_refresh(self) -> None:
         w = self._new_window(
@@ -682,16 +728,29 @@ class AppIntegrationTests(unittest.TestCase):
             ]
         )
         self.assertEqual(w._selected_mac(), "22:22:22:22:22:22")
+        w._update_battery({protocol.POD_LEFT: (85, protocol.STATUS_DISCHARGING)})
+        self.assertTrue(w._has_battery)
 
+        # Switching MAC via editable combo resets stale battery UI
         w.device_combo.setEditText("Custom (33:33:33:33:33:33)")
         self.assertEqual(w._selected_mac(), "33:33:33:33:33:33")
+        with patch.object(w.l2cap, "connect_to") as mock_connect:
+            w.connect_pods(force=True)
+        self.assertFalse(w._has_battery)
+        mock_connect.assert_called_once_with("33:33:33:33:33:33", force=True)
 
+        # Empty paired-device list uses an inactive placeholder and does not poll or fallback to any MAC
         with (
             patch("main.list_paired_devices", return_value=[]),
             patch("main.get_device_product_id", return_value=None),
         ):
             w.refresh_devices()
-        self.assertEqual(w._selected_mac(), w.default_mac)
+        self.assertEqual(w._selected_mac(), "")
+        self.assertEqual(w.device_combo.currentText(), main.NO_DEVICE_PLACEHOLDER)
+        with patch.object(w.l2cap, "connect_to") as mock_connect:
+            w.connect_pods()
+        mock_connect.assert_not_called()
+        self.assertEqual(w.batt_lbl.text(), main.NO_DEVICE_PLACEHOLDER)
         w._shutdown_resources()
         w.deleteLater()
 
@@ -840,6 +899,18 @@ class AppIntegrationTests(unittest.TestCase):
         w.closeEvent(ev2)
         self.assertTrue(ev2.isAccepted())
 
+        # IPC reads are capped at MAX_IPC_PAYLOAD_BYTES and sockets are scheduled for deletion
+        mock_conn = MagicMock()
+        mock_conn.bytesAvailable.return_value = 1
+        mock_conn.read.return_value = b"CYCLE\n"
+        mock_srv = MagicMock()
+        mock_srv.hasPendingConnections.side_effect = [True, False]
+        mock_srv.nextPendingConnection.return_value = mock_conn
+        main._handle_ipc_connections(w, mock_srv)
+        mock_conn.read.assert_called_once_with(main.MAX_IPC_PAYLOAD_BYTES)
+        mock_conn.close.assert_called_once()
+        mock_conn.deleteLater.assert_called_once()
+
         w._shutdown_resources()
         w.hide()
         server.close()
@@ -910,11 +981,13 @@ class AppIntegrationTests(unittest.TestCase):
 
     def test_ble_rssi_filter_and_model_detection_fallback(self) -> None:
         w = self._new_window(product_id=None)
-        weak_info = MagicMock()
-        weak_info.rssi.return_value = -90
-        weak_info.manufacturerData.return_value = b"\x07\x19\x00\x00\x00\x20\x98\x05" + b"\x00" * 19
-        w.ble_watcher._on_device(weak_info)
-        self.assertEqual(w.batt_lbl.text(), "Battery: Disconnected")
+        # Both weak (RSSI < -75) and unknown/cached (RSSI == 0) BLE frames are rejected
+        for rssi in (-90, 0):
+            filtered_info = MagicMock()
+            filtered_info.rssi.return_value = rssi
+            filtered_info.manufacturerData.return_value = b"\x07\x19\x00\x00\x00\x20\x98\x05" + b"\x00" * 19
+            w.ble_watcher._on_device(filtered_info)
+            self.assertEqual(w.batt_lbl.text(), "Battery: Disconnected")
 
         # Near BLE packet for AirPods 1st Gen (0x2002 -> bytes 0x02, 0x20) updates model & disables modes
         near_info = MagicMock()
@@ -1225,7 +1298,7 @@ class PackagingTests(unittest.TestCase):
         self.assertIn(f"Icon={app_id}", desktop_text)
         self.assertIn(f"StartupWMClass={app_id}", desktop_text)
 
-        # AppStream metainfo XML matches APP_ID, LICENSE, desktop-id, and GitHub URL
+        # AppStream metainfo XML matches APP_ID, LICENSE, desktop-id, APP_VERSION, and GitHub URL
         meta_root = ET.parse(root / f"{app_id}.metainfo.xml").getroot()
         self.assertEqual(meta_root.findtext("id"), app_id)
         self.assertEqual(meta_root.findtext("name"), "AirPods Controller")
@@ -1234,11 +1307,15 @@ class PackagingTests(unittest.TestCase):
         self.assertIsNotNone(meta_root.find("screenshots/screenshot/image"))
         self.assertTrue((root / "screenshots" / "main.png").is_file())
         self.assertIn("TincaFlorin/airpods-controller", meta_root.findtext("url[@type='homepage']") or "")
-        self.assertIsNotNone(meta_root.find("releases/release"))
+        latest_release = meta_root.find("releases/release")
+        self.assertIsNotNone(latest_release)
+        self.assertEqual(latest_release.attrib.get("version"), protocol.APP_VERSION)
 
-        # Flathub manifest bundles krb5, PySide6-Essentials + PySide6-Addons, and all repo scripts
+        # Flathub manifest bundles krb5, PySide6-Essentials + PySide6-Addons, APP_VERSION tag, and all scripts
         manifest_text = (root / f"{app_id}.yml").read_text(encoding="utf-8")
         self.assertIn(f"app-id: {app_id}", manifest_text)
+        self.assertIn(f"tag: v{protocol.APP_VERSION}", manifest_text)
+        self.assertIn(f"StartupWMClass={app_id}", (root / "install.sh").read_text(encoding="utf-8"))
         self.assertIn("runtime: org.freedesktop.Platform", manifest_text)
         self.assertIn("command: airpods-controller", manifest_text)
         self.assertIn("--allow=bluetooth", manifest_text)
@@ -1251,7 +1328,7 @@ class PackagingTests(unittest.TestCase):
         self.assertIn("PySide6-Addons==", manifest_text)
         self.assertIn("manylinux_2_34_x86_64.whl", manifest_text)
         self.assertIn("manylinux_2_39_aarch64.whl", manifest_text)
-        for mod in ("main.py", "cli.py", "bluetooth.py", "desktop.py", "protocol.py"):
+        for mod in ("src/main.py", "src/cli.py", "src/bluetooth.py", "src/desktop.py", "src/protocol.py"):
             self.assertIn(mod, manifest_text)
             self.assertTrue((root / mod).is_file())
 

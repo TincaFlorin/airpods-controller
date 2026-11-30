@@ -372,47 +372,41 @@ class L2CAPClient(QObject):
         try:
             self.sock.send(raw)
             return True
+        except BlockingIOError:
+            return False
         except OSError:
             self._handle_disconnect()
             return False
 
     def _on_data(self) -> None:
         """Read incoming AAP packets from the L2CAP socket and emit parsed events."""
-        if self.sock is None:
-            return
-        try:
-            data = self.sock.recv(1024)
-        except BlockingIOError:
-            return
-        except OSError:
-            self._handle_disconnect()
-            return
-        if not data:
-            self._handle_disconnect()
-            return
+        while self.sock is not None:
+            try:
+                data = self.sock.recv(1024)
+            except BlockingIOError:
+                return
+            except OSError:
+                self._handle_disconnect()
+                return
+            if not data:
+                self._handle_disconnect()
+                return
 
-        if data.startswith(HANDSHAKE_ACK_HEADER):
-            self._send_features()
-            return
-        if data.startswith(FEATURES_ACK_HEADER):
-            self._ensure_notify_req()
-            return
+            if data.startswith(HANDSHAKE_ACK_HEADER):
+                self._send_features()
+                continue
+            if data.startswith(FEATURES_ACK_HEADER):
+                self._ensure_notify_req()
+                continue
 
-        pods = parse_aap_battery(data)
-        if pods is not None:
-            self.battery_received.emit(pods)
-
-        mode = parse_aap_mode(data)
-        if mode is not None:
-            self.mode_received.emit(mode)
-
-        ears = parse_aap_ear_detection(data)
-        if ears is not None:
-            self.ear_detection_received.emit(ears)
-
-        conv = parse_aap_conversation_awareness(data)
-        if conv is not None:
-            self.conversation_awareness_received.emit(conv)
+            if (pods := parse_aap_battery(data)) is not None:
+                self.battery_received.emit(pods)
+            elif (mode := parse_aap_mode(data)) is not None:
+                self.mode_received.emit(mode)
+            elif (ears := parse_aap_ear_detection(data)) is not None:
+                self.ear_detection_received.emit(ears)
+            elif (conv := parse_aap_conversation_awareness(data)) is not None:
+                self.conversation_awareness_received.emit(conv)
 
 
 class BLEBatteryWatcher(QObject):
@@ -457,7 +451,7 @@ class BLEBatteryWatcher(QObject):
 
     def _on_device(self, info: QBluetoothDeviceInfo, *_) -> None:
         rssi = info.rssi()
-        if rssi != 0 and rssi < BLE_MIN_RSSI:
+        if rssi == 0 or rssi < BLE_MIN_RSSI:
             return
         raw = bytes(info.manufacturerData(APPLE_MANUFACTURER_ID))
         pods = parse_ble_battery(raw)

@@ -11,13 +11,15 @@ import argparse
 import json
 import re
 import signal
+import socket
 import sys
 from typing import Any
 
-from PySide6.QtCore import QCoreApplication, QTimer
+from PySide6.QtCore import QCoreApplication, QSocketNotifier, QTimer
 
 from bluetooth import L2CAPClient, get_device_product_id, list_paired_devices
 from protocol import (
+    APP_VERSION,
     CONVERSATION_PACKETS,
     EAR_IN_CASE,
     EAR_IN_EAR,
@@ -427,8 +429,22 @@ class _CLISession:
         def on_conv(enabled: bool) -> None:
             emit_event("conversation_awareness", enabled if self.as_json else ("On" if enabled else "Off"))
 
+        sig_read, sig_write = socket.socketpair()
+        sig_read.setblocking(False)
+        sig_write.setblocking(False)
         prev_sigint = signal.getsignal(signal.SIGINT)
-        signal.signal(signal.SIGINT, lambda *_: self._finish(0))
+        prev_wakeup_fd = signal.set_wakeup_fd(sig_write.fileno(), warn_on_full_buffer=False)
+        signal.signal(signal.SIGINT, lambda *_: None)
+        sig_notifier = QSocketNotifier(sig_read.fileno(), QSocketNotifier.Type.Read)
+
+        def on_sigint() -> None:
+            try:
+                sig_read.recv(64)
+            except OSError:
+                pass
+            self._finish(0)
+
+        sig_notifier.activated.connect(on_sigint)
         try:
             self.client.connected.connect(on_connected)
             self.client.battery_received.connect(on_battery)
@@ -438,7 +454,12 @@ class _CLISession:
             self.client.connect_to(self.mac)
             self.app.exec()
         finally:
+            sig_notifier.setEnabled(False)
+            sig_notifier.deleteLater()
+            signal.set_wakeup_fd(prev_wakeup_fd)
             signal.signal(signal.SIGINT, prev_sigint)
+            sig_read.close()
+            sig_write.close()
         return self.exit_code
 
 
@@ -447,6 +468,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="cli.py",
         description="Headless CLI for AirPods Controller (status, modes, and monitoring).",
+    )
+    parser.add_argument(
+        "-v",
+        "--version",
+        action="version",
+        version=f"AirPods Controller {APP_VERSION}",
     )
     parser.add_argument(
         "-m",

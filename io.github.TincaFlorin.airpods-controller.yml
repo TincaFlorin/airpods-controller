@@ -77,7 +77,7 @@ modules:
     buildsystem: simple
     build-commands:
       - install -d /app/lib/airpods-controller
-      - install -m644 main.py cli.py bluetooth.py desktop.py protocol.py /app/lib/airpods-controller/
+      - install -m644 src/main.py src/cli.py src/bluetooth.py src/desktop.py src/protocol.py /app/lib/airpods-controller/
       - install -Dm644 airpods.svg /app/share/icons/hicolor/scalable/apps/io.github.TincaFlorin.airpods-controller.svg
       - install -Dm644 io.github.TincaFlorin.airpods-controller.desktop /app/share/applications/io.github.TincaFlorin.airpods-controller.desktop
       - install -Dm644 io.github.TincaFlorin.airpods-controller.metainfo.xml /app/share/metainfo/io.github.TincaFlorin.airpods-controller.metainfo.xml
@@ -88,5 +88,4 @@ modules:
     sources:
       - type: git
         url: https://github.com/TincaFlorin/airpods-controller.git
-        tag: v0.1.0
-        commit: fe973e3ef48f11bf086677accd96d54b4d341cc2
+        tag: v0.1.1

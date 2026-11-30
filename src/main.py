@@ -45,6 +45,7 @@ from desktop import (
     set_autostart_enabled,
 )
 from protocol import (
+    APP_VERSION,
     CONVERSATION_PACKETS,
     EAR_IN_EAR,
     EAR_OUT_OF_EAR,
@@ -63,8 +64,11 @@ from protocol import (
 )
 
 APP_ID = "io.github.TincaFlorin.airpods-controller"
-ICON_PATH = Path(__file__).resolve().parent / "airpods.svg"
+_HERE = Path(__file__).resolve().parent
+ICON_PATH = _HERE / "airpods.svg" if (_HERE / "airpods.svg").is_file() else _HERE.parent / "airpods.svg"
 SINGLE_INSTANCE_TIMEOUT_MS = 200
+MAX_IPC_PAYLOAD_BYTES = 4096
+NO_DEVICE_PLACEHOLDER = "No paired devices found"
 LOW_BATTERY_THRESHOLD = 20
 LOW_BATTERY_RESET_THRESHOLD = 25
 MAC_RE = re.compile(r"([0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5})")
@@ -226,7 +230,6 @@ class AirPodsManager(QWidget):
         self._quitting = False
         self._model: AirPodsModel = UNKNOWN_AIRPODS_MODEL
         self._model_from_bluez = False
-        self.default_mac = "04:9D:05:F1:33:3E"  # Fallback MAC if device discovery yields none
 
         self.mpris = MPRISController()
 
@@ -500,7 +503,11 @@ class AirPodsManager(QWidget):
             self.device_combo.addItem(f"{name} ({mac})", mac)
 
         if not devices:
-            self.device_combo.addItem(self.default_mac, self.default_mac)
+            self.device_combo.addItem(NO_DEVICE_PLACEHOLDER, "")
+            self.l2cap.stop_retries()
+            if not self._has_battery:
+                self.batt_lbl.setText(NO_DEVICE_PLACEHOLDER)
+                self._update_tray_tooltip()
         else:
             # Preserve previous selection if present, otherwise auto-select the first AirPods entry
             target_idx = 0
@@ -577,9 +584,11 @@ class AirPodsManager(QWidget):
         # Only trust itemData when the user hasn't edited the combo box text away from that item
         if idx >= 0 and self.device_combo.currentText() == self.device_combo.itemText(idx):
             data = self.device_combo.itemData(idx)
-            if isinstance(data, str) and data:
+            if isinstance(data, str):
                 return data
         text = self.device_combo.currentText().strip()
+        if not text or text == NO_DEVICE_PLACEHOLDER:
+            return ""
         match = MAC_RE.search(text)
         return match.group(1) if match else text
 
@@ -587,6 +596,10 @@ class AirPodsManager(QWidget):
         """Connect to the currently selected Bluetooth MAC over L2CAP."""
         mac = self._selected_mac()
         if not mac:
+            self.l2cap.stop_retries()
+            if not self._has_battery:
+                self.batt_lbl.setText(NO_DEVICE_PLACEHOLDER)
+                self._update_tray_tooltip()
             return
         if not MAC_RE.fullmatch(mac):
             self.l2cap.stop_retries()
@@ -594,9 +607,10 @@ class AirPodsManager(QWidget):
             self._update_tray_tooltip()
             return
         if force and mac.lower() != self.l2cap.target_mac.lower():
+            self._reset_battery_state()
             self._refresh_device_model()
             self._load_saved_mode()
-        if force or self.batt_lbl.text() == "Battery: Disconnected":
+        if force or self.batt_lbl.text() in ("Battery: Disconnected", NO_DEVICE_PLACEHOLDER):
             self.batt_lbl.setText("Connecting...")
         self.l2cap.connect_to(mac, force=force)
 
@@ -608,7 +622,16 @@ class AirPodsManager(QWidget):
             mode = self._pending_cli_mode
             self._pending_cli_mode = None
             if mode in self._model.supported_modes:
-                QTimer.singleShot(500, lambda m=mode: self._select_mode(m))
+                target_mac = self.l2cap.target_mac
+                QTimer.singleShot(
+                    500,
+                    self,
+                    lambda m=mode, mac=target_mac: (
+                        self._select_mode(m)
+                        if self.l2cap.is_connected() and self.l2cap.target_mac == mac
+                        else None
+                    ),
+                )
 
     def _on_l2cap_disconnected(self) -> None:
         self._has_battery = False
@@ -905,9 +928,13 @@ def _handle_ipc_connections(window: AirPodsManager, server: QLocalServer) -> Non
         conn = server.nextPendingConnection()
         if conn is None:
             continue
-        conn.waitForReadyRead(50)
-        payload = bytes(conn.readAll()).decode("utf-8", errors="replace")
-        conn.close()
+        try:
+            if not conn.bytesAvailable():
+                conn.waitForReadyRead(50)
+            payload = bytes(conn.read(MAX_IPC_PAYLOAD_BYTES)).decode("utf-8", errors="replace")
+        finally:
+            conn.close()
+            conn.deleteLater()
         commands = [line for line in payload.splitlines() if line.strip()]
         if not commands:
             window.show_and_raise()
@@ -917,14 +944,30 @@ def _handle_ipc_connections(window: AirPodsManager, server: QLocalServer) -> Non
 
 
 def _single_instance_socket_path() -> str:
-    """Return the per-user QLocalServer socket path inside XDG_RUNTIME_DIR."""
-    runtime_dir = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.RuntimeLocation)
+    """Return the per-user QLocalServer socket path inside XDG_RUNTIME_DIR or a 0700 cache dir."""
     base_name = f"airpods-controller-{os.getuid()}"
-    return os.path.join(runtime_dir, base_name) if runtime_dir else base_name
+    runtime_dir = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.RuntimeLocation)
+    if runtime_dir:
+        return os.path.join(runtime_dir, base_name)
+    cache_dir = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.CacheLocation)
+    private_dir = (
+        os.path.join(cache_dir, "ipc")
+        if cache_dir
+        else os.path.join(os.path.expanduser("~"), ".cache", "airpods-controller")
+    )
+    os.makedirs(private_dir, mode=0o700, exist_ok=True)
+    os.chmod(private_dir, 0o700)
+    return os.path.join(private_dir, base_name)
 
 
 def _parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="AirPods Controller")
+    parser.add_argument(
+        "-v",
+        "--version",
+        action="version",
+        version=f"AirPods Controller {APP_VERSION}",
+    )
     parser.add_argument(
         "--mode",
         choices=list(MODE_LOOKUP.keys()),
@@ -1018,6 +1061,7 @@ def main() -> int:
 
     app = QApplication(sys.argv)
     app.setApplicationName("AirPods Controller")
+    app.setApplicationVersion(APP_VERSION)
     app.setDesktopFileName(APP_ID)
     _install_color_scheme_sync(app)
 

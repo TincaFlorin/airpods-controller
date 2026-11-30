@@ -10,6 +10,7 @@ System resources managed by this module:
 
 import os
 import subprocess
+import threading
 from pathlib import Path
 
 from PySide6.QtDBus import QDBusConnection, QDBusInterface, QDBusMessage, QDBusVariant
@@ -106,11 +107,12 @@ def set_autostart_enabled(
 def send_desktop_notification(title: str, body: str, icon_name: str = "audio-headphones") -> bool:
     """Send a desktop notification via `notify-send` as a fallback when tray popups are unavailable."""
     try:
-        subprocess.Popen(
-            ["notify-send", "-a", "AirPods Controller", "-i", icon_name, title, body],
+        proc = subprocess.Popen(
+            ["notify-send", "-a", "AirPods Controller", "-i", icon_name, "--", title, body],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
+        threading.Thread(target=proc.wait, daemon=True).start()
         return True
     except Exception:
         return False
