@@ -53,6 +53,7 @@ from protocol import (
     EAR_OUT_OF_EAR,
     MODE_NAMES,
     MODE_PACKETS,
+    NOTIFY_REQ_PACKET,
     POD_CASE,
     POD_LEFT,
     POD_RIGHT,
@@ -80,6 +81,7 @@ ICON_PATH = next((p for p in _ICON_CANDIDATES if p.is_file()), _HERE.parent / "a
 SINGLE_INSTANCE_TIMEOUT_MS = 200
 MAX_IPC_PAYLOAD_BYTES = 4096
 BLE_CASE_FALLBACK_TIMEOUT_MS = 12000
+CASE_AAP_REFRESH_DELAY_MS = 2500
 NO_DEVICE_PLACEHOLDER = "No paired devices found"
 LOW_BATTERY_THRESHOLD = 20
 LOW_BATTERY_RESET_THRESHOLD = 25
@@ -262,6 +264,9 @@ class AirPodsManager(QWidget):
         self._ble_case_timer = QTimer(self)
         self._ble_case_timer.setSingleShot(True)
         self._ble_case_timer.timeout.connect(self._stop_ble_case_fallback)
+        self._case_refresh_timer = QTimer(self)
+        self._case_refresh_timer.setSingleShot(True)
+        self._case_refresh_timer.timeout.connect(self._request_case_battery_refresh)
 
         self._build_ui()
         self.tray: QSystemTrayIcon | None = None
@@ -643,17 +648,25 @@ class AirPodsManager(QWidget):
         self.l2cap.connect_to(mac, force=force)
 
     def _start_ble_case_fallback(self) -> None:
-        """Temporarily run BLE scanning when a bud is in-case while L2CAP reports Case disconnected."""
+        """Temporarily run BLE scanning and schedule a one-shot AAP notify refresh when Case is missing."""
         if self._waiting_for_ble_case or not self._model.has_case:
             return
         self._waiting_for_ble_case = True
         log.debug("Starting BLE case fallback scan (L2CAP case battery unavailable)")
         self._ble_case_timer.start(BLE_CASE_FALLBACK_TIMEOUT_MS)
+        self._case_refresh_timer.start(CASE_AAP_REFRESH_DELAY_MS)
         self.ble_watcher.start()
 
+    def _request_case_battery_refresh(self) -> None:
+        """Re-send NOTIFY_REQ once after docking a single bud if Case battery is still unavailable."""
+        if self._waiting_for_ble_case and self.l2cap.is_connected():
+            log.debug("Requesting AAP notification refresh for missing Case battery")
+            self.l2cap.send_packet(NOTIFY_REQ_PACKET)
+
     def _stop_ble_case_fallback(self) -> None:
-        """Stop temporary BLE case fallback scanning while preserving normal disconnected scanning."""
+        """Stop temporary BLE/AAP case fallback timers while preserving normal disconnected scanning."""
         self._ble_case_timer.stop()
+        self._case_refresh_timer.stop()
         if not self._waiting_for_ble_case:
             return
         self._waiting_for_ble_case = False

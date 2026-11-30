@@ -1073,7 +1073,12 @@ class AppIntegrationTests(unittest.TestCase):
                 }
             )
             self.assertTrue(w._waiting_for_ble_case)
+            self.assertTrue(w._case_refresh_timer.isActive())
             mock_ble_start.assert_called_once()
+
+            # Delayed NOTIFY_REQ refresh fires once when Case battery is still unavailable
+            w._request_case_battery_refresh()
+            self.assertEqual(s_dev.recv(1024), protocol.NOTIFY_REQ_PACKET)
 
             # Mismatched AirPods model BLE frame (0x200E != 0x2014) is ignored while L2CAP is active
             other_info = MagicMock()
@@ -1089,6 +1094,7 @@ class AppIntegrationTests(unittest.TestCase):
             match_info.manufacturerData.return_value = b"\x07\x19\x01\x14\x20\x20\x56\x49" + b"\x00" * 19
             w.ble_watcher._on_device(match_info)
             self.assertFalse(w._waiting_for_ble_case)
+            self.assertFalse(w._case_refresh_timer.isActive())
             mock_ble_stop.assert_called_once()
             self.assertEqual(w._last_case, (90, protocol.STATUS_CHARGING))
             self.assertEqual(w._pod_labels[protocol.POD_LEFT].text(), "83%")
