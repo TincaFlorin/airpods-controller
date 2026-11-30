@@ -79,7 +79,7 @@ flatpak run --command=airpods-cli io.github.TincaFlorin.airpods-controller watch
 
 ---
 
-## Run or Build from Source (Developers)
+## Run from Source (Without Flatpak)
 
 Requires Python 3, `PySide6`, and BlueZ (`bluetoothctl`).
 
@@ -90,24 +90,9 @@ pip install PySide6
 python3 main.py
 ```
 
-### Desktop Launcher Install / Uninstall (Source Install)
+To add or remove an application menu launcher for the source install:
 
 ```bash
-# Install ~/.local/share/applications/airpods-controller.desktop
 ./install.sh
-
-# Remove the desktop/autostart entries, airpods_venv, __pycache__, and app data
 ./install.sh uninstall
-```
-
-### Build Flatpak Locally
-
-```bash
-flatpak-builder --force-clean --user --install build-dir io.github.TincaFlorin.airpods-controller.yml
-```
-
-### Run Offline Tests
-
-```bash
-QT_QPA_PLATFORM=offscreen ./airpods_venv/bin/python -m unittest discover -s tests -v
 ```
