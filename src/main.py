@@ -11,12 +11,13 @@ System resources managed by this module:
 
 import argparse
 import html
+import logging
 import os
 import re
 import sys
 from pathlib import Path
 
-from PySide6.QtCore import QByteArray, QRect, QSettings, QSize, QStandardPaths, Qt, QTimer
+from PySide6.QtCore import QByteArray, QLoggingCategory, QRect, QSettings, QSize, QStandardPaths, Qt, QTimer
 from PySide6.QtGui import QAction, QActionGroup, QColor, QFont, QFontMetrics, QIcon, QPalette
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import (
@@ -55,13 +56,17 @@ from protocol import (
     POD_LEFT,
     POD_RIGHT,
     POD_SINGLE,
+    QT_DEBUG_RULES,
     STATUS_CHARGING,
     STATUS_DISCHARGING,
     STATUS_DISCONNECTED,
     UNKNOWN_AIRPODS_MODEL,
     AirPodsModel,
+    configure_debug_logging,
     get_airpods_model,
 )
+
+log = logging.getLogger("airpods.main")
 
 APP_ID = "io.github.TincaFlorin.airpods-controller"
 _HERE = Path(__file__).resolve().parent
@@ -531,6 +536,12 @@ class AirPodsManager(QWidget):
         pid = get_device_product_id(mac) if MAC_RE.fullmatch(mac) else None
         self._model_from_bluez = pid is not None
         self._model = get_airpods_model(pid)
+        log.debug(
+            "Device model resolved (mac=%s, pid=%s): %s",
+            mac or "none",
+            f"0x{pid:04X}" if pid is not None else "unknown",
+            self._model.name,
+        )
         self._sync_control_availability()
 
     def _on_ble_model_detected(self, model_id: int) -> None:
@@ -936,6 +947,7 @@ def _handle_ipc_connections(window: AirPodsManager, server: QLocalServer) -> Non
             conn.close()
             conn.deleteLater()
         commands = [line for line in payload.splitlines() if line.strip()]
+        log.debug("IPC connection received %d command(s): %s", len(commands), commands or ["RAISE"])
         if not commands:
             window.show_and_raise()
         else:
@@ -983,6 +995,12 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
         "--tray",
         action="store_true",
         help="Start hidden in the system tray when available",
+    )
+    parser.add_argument(
+        "-d",
+        "--debug",
+        action="store_true",
+        help="Enable verbose debug logging to stderr (Bluetooth, D-Bus, IPC, and Qt logs)",
     )
     args, _unknown = parser.parse_known_args(argv)
     return args
@@ -1057,19 +1075,33 @@ def _install_color_scheme_sync(app: QApplication) -> None:
 def main() -> int:
     """Start the AirPods Controller GUI, or send IPC commands to the existing instance."""
     args = _parse_args(sys.argv[1:])
+    debug_enabled = configure_debug_logging(args.debug)
     requested_mode = MODE_LOOKUP.get(args.mode) if args.mode else None
 
     app = QApplication(sys.argv)
     app.setApplicationName("AirPods Controller")
     app.setApplicationVersion(APP_VERSION)
     app.setDesktopFileName(APP_ID)
+    if debug_enabled:
+        QLoggingCategory.setFilterRules(QT_DEBUG_RULES)
+        log.debug(
+            "Starting AirPods Controller v%s (flatpak=%s, python=%s, qpa=%s, desktop=%s, tray_available=%s)",
+            APP_VERSION,
+            is_flatpak(),
+            sys.version.split()[0],
+            app.platformName(),
+            os.environ.get("XDG_CURRENT_DESKTOP", ""),
+            QSystemTrayIcon.isSystemTrayAvailable(),
+        )
     _install_color_scheme_sync(app)
 
     # Resource: Local UNIX domain socket used to enforce a single running GUI instance & CLI IPC
     server_name = _single_instance_socket_path()
+    log.debug("Using IPC socket path: %s", server_name)
     probe = QLocalSocket()
     probe.connectToServer(server_name)
     if probe.waitForConnected(SINGLE_INSTANCE_TIMEOUT_MS):
+        log.debug("Connected to existing instance via IPC; forwarding command")
         if requested_mode:
             probe.write(f"MODE:{requested_mode}\n".encode("utf-8"))
         elif args.cycle_mode:
@@ -1085,8 +1117,10 @@ def main() -> int:
     server = QLocalServer(app)
     server.setSocketOptions(QLocalServer.SocketOption.UserAccessOption)
     if not server.listen(server_name):
+        log.debug("QLocalServer listen failed: %s", server.errorString())
         print(f"Warning: single-instance IPC disabled ({server.errorString()})", file=sys.stderr)
     else:
+        log.debug("QLocalServer listening on %s", server_name)
         app.aboutToQuit.connect(server.close)
 
     window = AirPodsManager(initial_mode=requested_mode)

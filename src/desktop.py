@@ -8,12 +8,15 @@ System resources managed by this module:
 - XDG autostart `.desktop` entry (`$XDG_CONFIG_HOME/autostart/airpods-controller.desktop`).
 """
 
+import logging
 import os
 import subprocess
 import threading
 from pathlib import Path
 
 from PySide6.QtDBus import QDBusConnection, QDBusInterface, QDBusMessage, QDBusVariant
+
+log = logging.getLogger("airpods.desktop")
 
 MPRIS_PREFIX = "org.mpris.MediaPlayer2."
 MPRIS_PATH = "/org/mpris/MediaPlayer2"
@@ -50,6 +53,7 @@ def set_flatpak_autostart_enabled(
     try:
         conn = bus or QDBusConnection.sessionBus()
         if not conn.isConnected():
+            log.debug("Background portal skipped: session D-Bus not connected")
             return False
         iface = QDBusInterface(PORTAL_DEST, PORTAL_PATH, PORTAL_BACKGROUND_IFACE, conn)
         reply = iface.call(
@@ -63,8 +67,16 @@ def set_flatpak_autostart_enabled(
                 "dbus-activatable": False,
             },
         )
-        return reply.type() == QDBusMessage.MessageType.ReplyMessage
-    except Exception:
+        ok = reply.type() == QDBusMessage.MessageType.ReplyMessage
+        log.debug(
+            "Background portal RequestBackground(autostart=%s) -> %s%s",
+            enabled,
+            ok,
+            f" ({reply.errorMessage()})" if not ok else "",
+        )
+        return ok
+    except Exception as exc:
+        log.debug("Background portal RequestBackground failed: %s", exc)
         return False
 
 
@@ -169,11 +181,13 @@ class MPRISController:
                     if self._call_player(bus, service, "Pause"):
                         paused.append(service)
             if paused:
+                log.debug("MPRIS paused players: %s", paused)
                 for service in paused:
                     if service not in self._paused_services:
                         self._paused_services.append(service)
             return paused
-        except Exception:
+        except Exception as exc:
+            log.debug("MPRIS pause_playing error: %s", exc)
             return []
 
     def resume_paused(self) -> list[str]:
@@ -187,8 +201,10 @@ class MPRISController:
                 for service in self._paused_services:
                     if self._call_player(bus, service, "Play"):
                         resumed.append(service)
-        except Exception:
-            pass
+                if resumed:
+                    log.debug("MPRIS resumed players: %s", resumed)
+        except Exception as exc:
+            log.debug("MPRIS resume_paused error: %s", exc)
         self._paused_services.clear()
         return resumed
 

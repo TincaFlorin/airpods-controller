@@ -58,6 +58,11 @@ flatpak run io.github.TincaFlorin.airpods-controller --tray
 
 # Print application version
 flatpak run io.github.TincaFlorin.airpods-controller --version
+
+# Run with verbose Bluetooth, D-Bus, IPC, and Qt debug logs
+flatpak run io.github.TincaFlorin.airpods-controller --debug
+# Or via Flatpak environment variable:
+flatpak run --env=AIRPODS_DEBUG=1 io.github.TincaFlorin.airpods-controller
 ```
 
 Or use the standalone terminal command (`airpods-cli`) without opening the window:
@@ -72,11 +77,12 @@ flatpak run --command=airpods-cli io.github.TincaFlorin.airpods-controller watch
 ```
 
 <details>
-<summary>CLI options (<code>--mac</code>, <code>--timeout</code>, <code>--json</code>, <code>--version</code>)</summary>
+<summary>CLI options (<code>--mac</code>, <code>--timeout</code>, <code>--json</code>, <code>--debug</code>, <code>--version</code>)</summary>
 
 - `-m MAC`, `--mac MAC` — Target a specific Bluetooth MAC address (defaults to your first paired AirPods).
 - `-t SECONDS`, `--timeout SECONDS` — Connection/response timeout in seconds (default: `5.0`).
 - `--json` — Print machine-readable JSON (or newline-delimited JSON for `watch`).
+- `-d`, `--debug` — Print verbose Bluetooth, L2CAP, BLE, D-Bus, and Qt debug logs to stderr (or set `AIRPODS_DEBUG=1`).
 - `-v`, `--version` — Print the application version (`0.1.1`) and exit.
 
 </details>

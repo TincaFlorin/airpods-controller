@@ -6,9 +6,48 @@ unit-tested independently.
 """
 
 from dataclasses import dataclass
+import logging
+import os
 import re
+import sys
 
 APP_VERSION = "0.1.1"
+DEBUG_ENV_VAR = "AIRPODS_DEBUG"
+QT_DEBUG_RULES = "qt.bluetooth*=true\nqt.dbus*=true"
+
+logging.getLogger("airpods").addHandler(logging.NullHandler())
+
+
+def is_debug_enabled() -> bool:
+    """Return True when verbose debug logging is enabled via `AIRPODS_DEBUG`."""
+    return os.environ.get(DEBUG_ENV_VAR, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def configure_debug_logging(enabled: bool = False) -> bool:
+    """Configure stderr debug logging for the `airpods.*` hierarchy and Qt env rules."""
+    active = enabled or is_debug_enabled()
+    logger = logging.getLogger("airpods")
+    debug_handlers = [h for h in logger.handlers if getattr(h, "_airpods_debug", False)]
+    if not active:
+        logger.setLevel(logging.WARNING)
+        for handler in debug_handlers:
+            logger.removeHandler(handler)
+        return False
+
+    if debug_handlers:
+        debug_handlers[0].setStream(sys.stderr)
+    else:
+        handler = logging.StreamHandler(sys.stderr)
+        handler._airpods_debug = True  # type: ignore[attr-defined]
+        handler.setFormatter(
+            logging.Formatter("%(asctime)s.%(msecs)03d [%(levelname)s] %(name)s: %(message)s", "%H:%M:%S")
+        )
+        logger.addHandler(handler)
+    logger.setLevel(logging.DEBUG)
+    logger.propagate = False
+    os.environ[DEBUG_ENV_VAR] = "1"
+    os.environ.setdefault("QT_LOGGING_RULES", QT_DEBUG_RULES.replace("\n", ";"))
+    return True
 
 # Bluetooth Classic L2CAP Protocol/Service Multiplexer (PSM) for Apple Accessory Protocol
 AAP_PSM = 0x1001

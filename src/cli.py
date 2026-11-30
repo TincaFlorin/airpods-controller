@@ -9,13 +9,14 @@ or script.
 
 import argparse
 import json
+import logging
 import re
 import signal
 import socket
 import sys
 from typing import Any
 
-from PySide6.QtCore import QCoreApplication, QSocketNotifier, QTimer
+from PySide6.QtCore import QCoreApplication, QLoggingCategory, QSocketNotifier, QTimer
 
 from bluetooth import L2CAPClient, get_device_product_id, list_paired_devices
 from protocol import (
@@ -29,12 +30,16 @@ from protocol import (
     POD_LEFT,
     POD_RIGHT,
     POD_SINGLE,
+    QT_DEBUG_RULES,
     STATUS_CHARGING,
     STATUS_DISCHARGING,
     STATUS_DISCONNECTED,
     AirPodsModel,
+    configure_debug_logging,
     get_airpods_model,
 )
+
+log = logging.getLogger("airpods.cli")
 
 DEFAULT_TIMEOUT_SEC = 5.0
 HANDSHAKE_SETTLE_MS = 450
@@ -492,6 +497,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Output JSON (or newline-delimited JSON for 'watch')",
     )
+    parser.add_argument(
+        "-d",
+        "--debug",
+        action="store_true",
+        help="Enable verbose debug logging to stderr (Bluetooth, D-Bus, and Qt logs)",
+    )
 
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("devices", help="List paired Bluetooth devices and detected AirPods models")
@@ -541,10 +552,14 @@ def run_cli(
     """Execute the headless CLI with `argv` and return a process exit code."""
     parser = build_parser()
     args = parser.parse_args(argv)
+    debug_enabled = configure_debug_logging(args.debug)
 
     app = QCoreApplication.instance()
     if app is None:
         app = QCoreApplication(sys.argv[:1])
+    if debug_enabled:
+        QLoggingCategory.setFilterRules(QT_DEBUG_RULES)
+        log.debug("CLI command=%s mac=%s timeout=%.2fs", args.command, args.mac or "auto", args.timeout)
 
     if args.command == "devices":
         return _cmd_devices(args.json)
@@ -561,6 +576,7 @@ def run_cli(
 
     mac, name = resolved
     model = get_airpods_model(get_device_product_id(mac))
+    log.debug("CLI target mac=%s name=%r model=%s", mac, name, model.name)
     client = client_factory()
     session = _CLISession(app, client, mac, name, model, args.timeout, args.json)
 

@@ -178,6 +178,24 @@ class ProtocolTests(unittest.TestCase):
             protocol.parse_aap_conversation_awareness(b"\x04\x00\x04\x00\x09\x00\x28")
         )
 
+    def test_configure_debug_logging_and_env(self) -> None:
+        buf = io.StringIO()
+        try:
+            with patch.dict(os.environ, {}, clear=False):
+                os.environ.pop(protocol.DEBUG_ENV_VAR, None)
+                os.environ.pop("QT_LOGGING_RULES", None)
+                self.assertFalse(protocol.configure_debug_logging(False))
+                with contextlib.redirect_stderr(buf):
+                    self.assertTrue(protocol.configure_debug_logging(True))
+                    bluetooth.log.debug("probe packet")
+                self.assertIn("probe packet", buf.getvalue())
+                self.assertEqual(os.environ.get(protocol.DEBUG_ENV_VAR), "1")
+                self.assertIn("qt.bluetooth*=true", os.environ.get("QT_LOGGING_RULES", ""))
+        finally:
+            os.environ.pop(protocol.DEBUG_ENV_VAR, None)
+            os.environ.pop("QT_LOGGING_RULES", None)
+            protocol.configure_debug_logging(False)
+
 
 class BluetoothTests(unittest.TestCase):
     def test_list_paired_devices_and_product_id_lookup(self) -> None:
@@ -693,10 +711,12 @@ class AppIntegrationTests(unittest.TestCase):
         w_max.deleteLater()
 
     def test_cli_arg_parsing_and_socket_path(self) -> None:
-        args = main._parse_args(["--mode", "ANC", "--cycle-mode", "--tray", "--unknown-qt-flag"])
+        args = main._parse_args(["--mode", "ANC", "--cycle-mode", "--tray", "--debug", "--unknown-qt-flag"])
         self.assertEqual(args.mode, "anc")
         self.assertTrue(args.cycle_mode)
         self.assertTrue(args.tray)
+        self.assertTrue(args.debug)
+        self.assertTrue(cli.build_parser().parse_args(["--debug", "devices"]).debug)
 
         with patch("main.QStandardPaths.writableLocation", return_value="/run/user/1000"):
             self.assertEqual(
