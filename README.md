@@ -1,26 +1,87 @@
 # AirPods Controller
 
-A lightweight PySide6 (Qt6) desktop utility and CLI for Linux to manage AirPods Noise Control modes and monitor battery and charging status.
+Control your Apple AirPods on Linux — switch Noise Control modes, check Left, Right, and Case battery levels, and automatically pause media when you take an earbud out.
 
-## Features
+![AirPods Controller window](screenshots/main.png)
 
-- **Noise Control Modes**: Switch between `Off`, `ANC`, `Transparency`, and `Adaptive` over Bluetooth Classic L2CAP (`0x1001`), plus toggle **Conversation Awareness** (`0x28`).
-- **Multi-Generation Support & Capability Gating**: Automatically identifies AirPods 1/2/3/4, AirPods 4 (ANC), AirPods Pro 1/2/3, and AirPods Max (Lightning/USB-C) via BlueZ `Modalias` (with BLE fallback), enabling only the modes, Conversation Awareness, and battery cards (`Left`/`Right`/`Case` vs. single `Headphones`) supported by that generation and current connection state.
-- **Battery Cards & Charging Status**: Displays Left, Right, and Case progress bars and battery percentages, highlighting charging components in green with a `⚡` indicator.
-- **System Tray, Autostart & Theme Sync**: Minimizes to the system tray with quick mode-switching actions, live tooltip summary, a **Start on login** toggle (`~/.config/autostart/airpods-controller.desktop`), and automatic system dark/light palette synchronization via `QStyleHints.colorScheme()`.
-- **Auto-Pause on Ear Removal**: Detects single-bud and dual-bud in-ear status (`0x06 0x00`) and automatically pauses/resumes active MPRIS2 media players (e.g. Spotify, Firefox) over session D-Bus.
-- **Low-Battery Notifications**: Alerts when Left, Right, or Case drops to `≤20%` while discharging.
-- **CLI / Shortcut Control**: Run `--mode <off|anc|transparency|adaptive>`, `--cycle-mode`, or `--tray` to control the running instance via local IPC (ideal for desktop global shortcuts).
-- **Bluetooth Device Selector & BLE Fallback**: Queries BlueZ D-Bus (`org.bluez` via `GetManagedObjects` with `Introspect` + `Properties.Get` and `bluetoothctl` fallbacks), retries L2CAP automatically, caches Case battery, and falls back to Apple BLE Proximity Pairing (`0x004C`) advertisements while disconnected.
-- **GUI & Headless CLI**: Run `main.py` for the desktop/tray UI (with `--mode`, `--cycle-mode`, `--tray` IPC flags), or run `cli.py` in headless terminals, SSH sessions, and scripts with human-readable or `--json` output.
+## What It Can Do
+
+- **Noise Control & Conversation Awareness**: Switch between **Off**, **ANC**, **Transparency**, and **Adaptive**, and toggle **Conversation Awareness**.
+- **Automatic Model Detection**: Recognizes AirPods 1–4, AirPods 4 (ANC), AirPods Pro 1–3, and AirPods Max, showing only the buttons and battery cards supported by your model.
+- **Battery & Charging Status**: Shows Left, Right, and Case battery bars and percentages, highlights charging items in green (`⚡`), and notifies you when battery drops to `20%` or lower.
+- **Auto-Pause on Ear Removal**: Pauses music or video players (like Spotify or Firefox) when you remove an earbud and resumes when you put it back in.
+- **System Tray, Autostart & Dark Mode**: Minimizes to the system tray for quick mode switching, optionally starts on login, and automatically follows your desktop's dark or light theme.
+- **Keyboard Shortcuts & Terminal Control**: Switch or cycle modes from desktop shortcuts or the terminal.
 
 ## Requirements
 
-- Linux with BlueZ (`bluetoothctl`)
-- Python 3
-- `PySide6`
+- A Linux desktop (GNOME, KDE, XFCE, etc.) with Bluetooth enabled
+- Your AirPods paired in your system's Bluetooth settings
 
-## Setup & Usage
+## Installation (Recommended: Flatpak)
+
+### Option 1: Install from the Flatpak Repository (Automatic Updates)
+
+Run these commands once in a terminal:
+
+```bash
+flatpak remote-add --user --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
+flatpak remote-add --user --if-not-exists --from airpods-controller https://tincaflorin.github.io/airpods-controller/airpods-controller.flatpakrepo
+flatpak install --user airpods-controller io.github.TincaFlorin.airpods-controller
+```
+
+After installation, launch **AirPods Controller** from your application menu (or run `flatpak run io.github.TincaFlorin.airpods-controller`).
+
+### Option 2: Download from GitHub Releases
+
+1. Download the `.flatpak` file for your computer (`x86_64` for standard PCs/laptops, or `aarch64` for ARM devices) from the [Releases](https://github.com/TincaFlorin/airpods-controller/releases) page.
+2. Open it in your software center, or install it from a terminal:
+   ```bash
+   flatpak install --user ./airpods-controller-x86_64.flatpak
+   ```
+
+> **Note for GNOME users:** GNOME does not show system tray icons by default. The app works normally without a tray icon (closing the window quits the app, and notifications still appear). If you want the tray icon on GNOME, install the **AppIndicator and KStatusNotifierItem Support** extension.
+
+## Keyboard Shortcuts & Terminal Commands
+
+You can bind a desktop shortcut to control a running **AirPods Controller** window:
+
+```bash
+# Cycle to the next listening mode
+flatpak run io.github.TincaFlorin.airpods-controller --cycle-mode
+
+# Switch directly to a mode (off, anc, transparency, adaptive)
+flatpak run io.github.TincaFlorin.airpods-controller --mode anc
+
+# Start minimized in the system tray
+flatpak run io.github.TincaFlorin.airpods-controller --tray
+```
+
+Or use the standalone terminal command (`airpods-cli`) without opening the window:
+
+```bash
+flatpak run --command=airpods-cli io.github.TincaFlorin.airpods-controller devices
+flatpak run --command=airpods-cli io.github.TincaFlorin.airpods-controller status
+flatpak run --command=airpods-cli io.github.TincaFlorin.airpods-controller mode anc
+flatpak run --command=airpods-cli io.github.TincaFlorin.airpods-controller cycle
+flatpak run --command=airpods-cli io.github.TincaFlorin.airpods-controller conversation on
+flatpak run --command=airpods-cli io.github.TincaFlorin.airpods-controller watch
+```
+
+<details>
+<summary>CLI options (<code>--mac</code>, <code>--timeout</code>, <code>--json</code>)</summary>
+
+- `-m MAC`, `--mac MAC` — Target a specific Bluetooth MAC address (defaults to your first paired AirPods).
+- `-t SECONDS`, `--timeout SECONDS` — Connection/response timeout in seconds (default: `5.0`).
+- `--json` — Print machine-readable JSON (or newline-delimited JSON for `watch`).
+
+</details>
+
+---
+
+## Run or Build from Source (Developers)
+
+Requires Python 3, `PySide6`, and BlueZ (`bluetoothctl`).
 
 ```bash
 python3 -m venv airpods_venv
@@ -29,89 +90,23 @@ pip install PySide6
 python3 main.py
 ```
 
-### Desktop GUI (`main.py`)
-
-CLI options for shortcuts or autostart (forwarded to the running GUI instance via local IPC):
+### Desktop Launcher Install / Uninstall (Source Install)
 
 ```bash
-./airpods_venv/bin/python main.py --tray
-./airpods_venv/bin/python main.py --mode anc
-./airpods_venv/bin/python main.py --cycle-mode
-```
-
-### Headless CLI (`cli.py`)
-
-`cli.py` runs without a display server (`QCoreApplication`) and connects directly over Bluetooth L2CAP (`0x1001`).
-
-```bash
-# List paired Bluetooth devices and detected AirPods models
-./airpods_venv/bin/python cli.py devices
-
-# Show battery levels, listening mode, ear detection, and Conversation Awareness
-./airpods_venv/bin/python cli.py status
-./airpods_venv/bin/python cli.py --json status
-
-# Switch or cycle listening mode
-./airpods_venv/bin/python cli.py mode anc
-./airpods_venv/bin/python cli.py cycle
-
-# Toggle Conversation Awareness (AirPods Pro 2/3 & AirPods 4 ANC)
-./airpods_venv/bin/python cli.py conversation on
-
-# Stream live battery/mode/sensor events (Ctrl+C to stop)
-./airpods_venv/bin/python cli.py watch
-./airpods_venv/bin/python cli.py --json watch
-```
-
-Global CLI flags:
-- `-m MAC`, `--mac MAC` — Target a specific Bluetooth MAC address (defaults to the first paired AirPods device).
-- `-t SECONDS`, `--timeout SECONDS` — Connection/response timeout in seconds (default: `5.0`).
-- `--json` — Emit JSON (or newline-delimited JSON for `watch`).
-
-## Desktop Entry Install / Uninstall
-
-To install the `.desktop` launcher into `~/.local/share/applications/airpods-controller.desktop`:
-
-```bash
+# Install ~/.local/share/applications/airpods-controller.desktop
 ./install.sh
-```
 
-To remove the `.desktop` launcher (including any legacy `airpods-manager.desktop` entry), autostart entry, `airpods_venv`, `__pycache__`, and app data directories:
-
-```bash
+# Remove the desktop/autostart entries, airpods_venv, __pycache__, and app data
 ./install.sh uninstall
 ```
 
-## Flatpak Repository & Build
-
-### Install from GitHub Pages Flatpak Repo
-
-Once GitHub Pages is enabled (**Settings → Pages → Source: GitHub Actions**), `.github/workflows/flatpak-repo.yml` publishes `x86_64` and `aarch64` builds to `https://tincaflorin.github.io/airpods-controller/`:
-
-```bash
-flatpak remote-add --user --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
-# If repository secret GPG_PRIVATE_KEY is configured:
-flatpak remote-add --user --if-not-exists --from airpods-controller https://tincaflorin.github.io/airpods-controller/airpods-controller.flatpakrepo
-# Or without GPG signing:
-flatpak remote-add --user --if-not-exists --no-gpg-verify airpods-controller https://tincaflorin.github.io/airpods-controller/
-flatpak install --user airpods-controller io.github.TincaFlorin.airpods-controller
-```
-
-On `v*` tag pushes, the workflow also attaches `airpods-controller-x86_64.flatpak` and `airpods-controller-aarch64.flatpak` bundles to the GitHub Release.
-
-### Build Locally from Source
-
-Build and install locally with `flatpak-builder` (`org.freedesktop.Platform` `26.08` for `x86_64` and `aarch64`):
+### Build Flatpak Locally
 
 ```bash
 flatpak-builder --force-clean --user --install build-dir io.github.TincaFlorin.airpods-controller.yml
-flatpak run io.github.TincaFlorin.airpods-controller
-flatpak run --command=airpods-cli io.github.TincaFlorin.airpods-controller status
 ```
 
-## Testing
-
-Run the offline `unittest` suite (covers `protocol`, `bluetooth`, `desktop`, `main` GUI/IPC/persistence/theme sync, `cli`, and Flatpak metadata with mocked Bluetooth/D-Bus/`socketpair`, no AirPods hardware required):
+### Run Offline Tests
 
 ```bash
 QT_QPA_PLATFORM=offscreen ./airpods_venv/bin/python -m unittest discover -s tests -v
