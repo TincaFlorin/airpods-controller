@@ -18,12 +18,15 @@ install_app() {
 
     mkdir -p "$DESKTOP_DIR"
 
+    exec_venv="${VENV_PY//%/%%}"
+    exec_main="${APP_DIR//%/%%}/src/main.py"
+
     cat > "$DESKTOP_FILE" <<EOF
 [Desktop Entry]
 Type=Application
 Name=AirPods Controller
 Comment=Control AirPods ANC modes and view battery
-Exec="$VENV_PY" "$APP_DIR/src/main.py"
+Exec="$exec_venv" "$exec_main"
 Path=$APP_DIR
 Icon=$APP_DIR/airpods.svg
 Terminal=false

@@ -80,6 +80,20 @@ def set_flatpak_autostart_enabled(
         return False
 
 
+def _sanitize_desktop_value(value: str) -> str:
+    """Reject control line breaks that could inject additional `.desktop` keys."""
+    if "\n" in value or "\r" in value:
+        raise ValueError("Desktop entry value must not contain newline characters")
+    return value
+
+
+def _escape_desktop_exec_arg(arg: str) -> str:
+    """Escape a single argument inside a double-quoted Desktop Entry `Exec=` value."""
+    _sanitize_desktop_value(arg)
+    escaped = arg.replace("\\", "\\\\").replace('"', '\\"').replace("$", "\\$").replace("`", "\\`")
+    return escaped.replace("%", "%%")
+
+
 def set_autostart_enabled(
     enabled: bool,
     python_exe: str,
@@ -97,15 +111,19 @@ def set_autostart_enabled(
         return True
 
     target.parent.mkdir(parents=True, exist_ok=True)
+    safe_python = _escape_desktop_exec_arg(python_exe)
+    safe_script = _escape_desktop_exec_arg(str(script_path))
+    safe_workdir = _sanitize_desktop_value(str(script_path.parent))
+    safe_icon = _sanitize_desktop_value(str(icon_path))
     content = "\n".join(
         [
             "[Desktop Entry]",
             "Type=Application",
             "Name=AirPods Controller",
             "Comment=Control AirPods ANC modes and view battery",
-            f'Exec="{python_exe}" "{script_path}" --tray',
-            f"Path={script_path.parent}",
-            f"Icon={icon_path}",
+            f'Exec="{safe_python}" "{safe_script}" --tray',
+            f"Path={safe_workdir}",
+            f"Icon={safe_icon}",
             "Terminal=false",
             "Categories=Utility;AudioVideo;",
             "StartupWMClass=airpods-controller",

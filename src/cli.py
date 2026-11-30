@@ -10,6 +10,7 @@ or script.
 import argparse
 import json
 import logging
+import math
 import re
 import signal
 import socket
@@ -468,6 +469,17 @@ class _CLISession:
         return self.exit_code
 
 
+def _parse_timeout(raw: str) -> float:
+    """Validate `--timeout` as a finite non-negative number of seconds."""
+    try:
+        val = float(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid timeout value: {raw!r}") from exc
+    if not math.isfinite(val) or val < 0:
+        raise argparse.ArgumentTypeError(f"timeout must be a finite number >= 0, got {raw!r}")
+    return val
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build the CLI argument parser."""
     parser = argparse.ArgumentParser(
@@ -488,7 +500,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "-t",
         "--timeout",
-        type=float,
+        type=_parse_timeout,
         default=DEFAULT_TIMEOUT_SEC,
         help=f"Connection timeout in seconds (default: {DEFAULT_TIMEOUT_SEC})",
     )

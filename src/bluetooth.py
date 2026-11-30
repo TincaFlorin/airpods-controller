@@ -48,7 +48,10 @@ BLE_SCAN_TIMEOUT_MS = 5000
 BLE_RESTART_DELAY_MS = 2000
 # Ignore distant BLE Proximity Pairing advertisements to reduce accidental spoofing from nearby devices
 BLE_MIN_RSSI = -75
+# Bound frames drained per QSocketNotifier wakeup so rapid packet bursts cannot starve the UI loop
+MAX_PACKETS_PER_READ = 64
 
+MAC_RE = re.compile(r"^[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}$")
 BLUETOOTHCTL_LINE_RE = re.compile(r"^Device\s+([0-9A-Fa-f:]{17})\s+(.+)$")
 
 
@@ -169,8 +172,9 @@ def list_paired_devices() -> list[tuple[str, str]]:
 
 def get_device_product_id(mac: str) -> int | None:
     """Look up the Apple Bluetooth Product ID for `mac` from BlueZ `Modalias` (or `bluetoothctl info`)."""
-    if not mac:
+    if not mac or not MAC_RE.fullmatch(mac.strip()):
         return None
+    mac = mac.strip()
     target = mac.upper()
     for dev in _fetch_bluez_devices():
         if str(dev.get("Address", "")).upper() == target:
@@ -401,7 +405,9 @@ class L2CAPClient(QObject):
 
     def _on_data(self) -> None:
         """Read incoming AAP packets from the L2CAP socket and emit parsed events."""
-        while self.sock is not None:
+        for _ in range(MAX_PACKETS_PER_READ):
+            if self.sock is None:
+                return
             try:
                 data = self.sock.recv(1024)
             except BlockingIOError:

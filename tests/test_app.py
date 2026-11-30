@@ -412,6 +412,20 @@ class BluetoothTests(unittest.TestCase):
         self.assertFalse(client.send_packet(b"\x01"))
         self.assertFalse(client.is_connected())
 
+        # _on_data caps reads per wakeup to MAX_PACKETS_PER_READ so floods cannot starve Qt
+        flood_sock = MagicMock()
+        flood_sock.recv.return_value = protocol.MODE_PACKETS["Off"]
+        client.sock = flood_sock
+        client._on_data()
+        self.assertEqual(flood_sock.recv.call_count, bluetooth.MAX_PACKETS_PER_READ)
+        client.sock = None
+
+        # Invalid MAC inputs are rejected before calling `bluetoothctl info`
+        with patch("bluetooth.subprocess.check_output") as mock_bt:
+            self.assertIsNone(bluetooth.get_device_product_id("--help"))
+            self.assertIsNone(bluetooth.get_device_product_id("not-a-mac"))
+            mock_bt.assert_not_called()
+
         # connect_to(force=True) increments seq and spawns worker, ignored after close()
         with patch("bluetooth.threading.Thread") as mock_thread:
             client.connect_to("AA:BB:CC:DD:EE:FF", force=True)
@@ -505,6 +519,27 @@ class DesktopTests(unittest.TestCase):
 
         bus.isConnected.return_value = False
         self.assertFalse(desktop.set_flatpak_autostart_enabled(False, bus=bus))
+
+    def test_autostart_escapes_percent_and_rejects_newlines(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            entry_path = Path(tmp) / "autostart.desktop"
+            desktop.set_autostart_enabled(
+                True,
+                "/usr/bin/python3",
+                Path("/opt/100%dir/main.py"),
+                Path("/opt/100%dir/airpods.svg"),
+                entry_path,
+            )
+            content = entry_path.read_text(encoding="utf-8")
+            self.assertIn('Exec="/usr/bin/python3" "/opt/100%%dir/main.py" --tray', content)
+            with self.assertRaises(ValueError):
+                desktop.set_autostart_enabled(
+                    True,
+                    "/usr/bin/python3",
+                    Path("/tmp/bad\nExec=evil/main.py"),
+                    Path("/tmp/airpods.svg"),
+                    entry_path,
+                )
 
     def test_send_desktop_notification(self) -> None:
         import threading
@@ -740,6 +775,13 @@ class AppIntegrationTests(unittest.TestCase):
             self.assertEqual(cm.exception.code, 0)
             self.assertIn(protocol.APP_VERSION, ver_out.getvalue())
 
+        # Non-finite or negative CLI timeouts are rejected cleanly
+        for bad_timeout in ("inf", "nan", "-1"):
+            err_buf = io.StringIO()
+            with contextlib.redirect_stderr(err_buf), self.assertRaises(SystemExit) as cm:
+                cli.build_parser().parse_args(["--timeout", bad_timeout, "status"])
+            self.assertEqual(cm.exception.code, 2)
+
     def test_device_selection_and_refresh(self) -> None:
         w = self._new_window(
             devices=[
@@ -912,6 +954,35 @@ class AppIntegrationTests(unittest.TestCase):
         self.assertIn("AirPods Controller (Transparency)", tooltip)
         self.assertIn("L: 80%", tooltip)
 
+        # IPC reads are capped at MAX_IPC_PAYLOAD_BYTES and sockets are scheduled for deletion
+        mock_conn = MagicMock()
+        mock_conn.bytesAvailable.return_value = 1
+        mock_conn.read.return_value = b"CYCLE\n"
+        mock_srv = MagicMock()
+        mock_srv.hasPendingConnections.side_effect = [True, False]
+        mock_srv.nextPendingConnection.return_value = mock_conn
+        main._handle_ipc_connections(w, mock_srv)
+        self.assertEqual(s_dev.recv(1024), protocol.MODE_PACKETS["Adaptive"])
+        mock_conn.read.assert_called_once_with(main.MAX_IPC_PAYLOAD_BYTES)
+        mock_conn.close.assert_called_once()
+        mock_conn.deleteLater.assert_called_once()
+
+        # Async IPC path does not block on waitForReadyRead when bytes arrive via readyRead
+        async_conn = MagicMock()
+        async_conn.bytesAvailable.return_value = 0
+        async_conn.state.return_value = QLocalSocket.LocalSocketState.ConnectedState
+        async_conn.read.return_value = b"MODE:anc\n"
+        async_srv = MagicMock()
+        async_srv.hasPendingConnections.side_effect = [True, False]
+        async_srv.nextPendingConnection.return_value = async_conn
+        main._handle_ipc_connections(w, async_srv)
+        async_conn.waitForReadyRead.assert_not_called()
+        cb = async_conn.readyRead.connect.call_args[0][0]
+        cb()
+        self.assertEqual(s_dev.recv(1024), protocol.MODE_PACKETS["ANC"])
+        async_conn.close.assert_called_once()
+        async_conn.deleteLater.assert_called_once()
+
         w.show()
         ev = QCloseEvent()
         w.closeEvent(ev)
@@ -922,18 +993,6 @@ class AppIntegrationTests(unittest.TestCase):
         ev2 = QCloseEvent()
         w.closeEvent(ev2)
         self.assertTrue(ev2.isAccepted())
-
-        # IPC reads are capped at MAX_IPC_PAYLOAD_BYTES and sockets are scheduled for deletion
-        mock_conn = MagicMock()
-        mock_conn.bytesAvailable.return_value = 1
-        mock_conn.read.return_value = b"CYCLE\n"
-        mock_srv = MagicMock()
-        mock_srv.hasPendingConnections.side_effect = [True, False]
-        mock_srv.nextPendingConnection.return_value = mock_conn
-        main._handle_ipc_connections(w, mock_srv)
-        mock_conn.read.assert_called_once_with(main.MAX_IPC_PAYLOAD_BYTES)
-        mock_conn.close.assert_called_once()
-        mock_conn.deleteLater.assert_called_once()
 
         w._shutdown_resources()
         w.hide()
@@ -973,6 +1032,11 @@ class AppIntegrationTests(unittest.TestCase):
             self.assertEqual(mock_notify.call_count, 1)
             w._update_battery({protocol.POD_LEFT: (26, protocol.STATUS_CHARGING)})
             w._update_battery({protocol.POD_LEFT: (18, protocol.STATUS_DISCHARGING)})
+            self.assertEqual(mock_notify.call_count, 2)
+
+            # Unauthenticated BLE battery readings must not trigger low-battery notifications
+            w._low_notified.clear()
+            w._update_battery({protocol.POD_LEFT: (10, protocol.STATUS_DISCHARGING)}, is_ble=True)
             self.assertEqual(mock_notify.call_count, 2)
 
         with (
@@ -1444,6 +1508,10 @@ class PackagingTests(unittest.TestCase):
         for mod in ("src/main.py", "src/cli.py", "src/bluetooth.py", "src/desktop.py", "src/protocol.py"):
             self.assertIn(mod, manifest_text)
             self.assertTrue((root / mod).is_file())
+
+        # CI workflow uses least-privilege top-level read permissions
+        wf_text = (root / ".github" / "workflows" / "flatpak-repo.yml").read_text(encoding="utf-8")
+        self.assertIn("permissions:\n  contents: read", wf_text)
 
 
 if __name__ == "__main__":

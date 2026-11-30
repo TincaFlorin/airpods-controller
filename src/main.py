@@ -17,7 +17,18 @@ import re
 import sys
 from pathlib import Path
 
-from PySide6.QtCore import QByteArray, QLoggingCategory, QRect, QSettings, QSize, QStandardPaths, Qt, QTimer
+from PySide6.QtCore import (
+    QByteArray,
+    QLockFile,
+    QLoggingCategory,
+    QObject,
+    QRect,
+    QSettings,
+    QSize,
+    QStandardPaths,
+    Qt,
+    QTimer,
+)
 from PySide6.QtGui import QAction, QActionGroup, QColor, QFont, QFontMetrics, QIcon, QPalette
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import (
@@ -715,11 +726,11 @@ class AirPodsManager(QWidget):
         if not self._waiting_for_ble_case or not self._model.has_case:
             return
         ble_pid = self.ble_watcher.last_model_id
-        if self._model.product_id is not None and ble_pid is not None and ble_pid != self._model.product_id:
+        if self._model.product_id is None or ble_pid != self._model.product_id:
             log.debug(
-                "Ignoring BLE case frame for mismatched model 0x%04X (expected 0x%04X)",
-                ble_pid,
-                self._model.product_id,
+                "Ignoring BLE case frame (ble_pid=%s, expected=%s)",
+                f"0x{ble_pid:04X}" if ble_pid is not None else "unknown",
+                f"0x{self._model.product_id:04X}" if self._model.product_id is not None else "unknown",
             )
             return
         case_entry = pods.get(POD_CASE)
@@ -909,6 +920,8 @@ class AirPodsManager(QWidget):
 
     def _check_low_battery(self, pods: dict[int, tuple[int, int]]) -> None:
         """Notify once per pod when discharging at or below `LOW_BATTERY_THRESHOLD`."""
+        if self._last_battery_is_ble:
+            return
         for pod_id, name in self._active_pod_labels().items():
             entry = pods.get(pod_id)
             if entry is None:
@@ -1025,26 +1038,50 @@ class AirPodsManager(QWidget):
         super().closeEvent(event)
 
 
+def _dispatch_ipc_conn(window: AirPodsManager, conn: QLocalSocket) -> None:
+    """Read, close, and dispatch a single `QLocalSocket` IPC connection."""
+    try:
+        payload = bytes(conn.read(MAX_IPC_PAYLOAD_BYTES)).decode("utf-8", errors="replace")
+    finally:
+        conn.close()
+        conn.deleteLater()
+    commands = [line for line in payload.splitlines() if line.strip()]
+    log.debug("IPC connection received %d command(s): %s", len(commands), commands or ["RAISE"])
+    if not commands:
+        window.show_and_raise()
+    else:
+        for cmd in commands:
+            window.handle_ipc_command(cmd)
+
+
 def _handle_ipc_connections(window: AirPodsManager, server: QLocalServer) -> None:
-    """Read CLI commands from incoming local-socket connections and dispatch them."""
+    """Read CLI commands from incoming local-socket connections without blocking the UI thread."""
     while server.hasPendingConnections():
         conn = server.nextPendingConnection()
         if conn is None:
             continue
-        try:
-            if not conn.bytesAvailable():
-                conn.waitForReadyRead(50)
-            payload = bytes(conn.read(MAX_IPC_PAYLOAD_BYTES)).decode("utf-8", errors="replace")
-        finally:
-            conn.close()
-            conn.deleteLater()
-        commands = [line for line in payload.splitlines() if line.strip()]
-        log.debug("IPC connection received %d command(s): %s", len(commands), commands or ["RAISE"])
-        if not commands:
-            window.show_and_raise()
-        else:
-            for cmd in commands:
-                window.handle_ipc_command(cmd)
+        if conn.bytesAvailable() > 0 or conn.state() != QLocalSocket.LocalSocketState.ConnectedState:
+            _dispatch_ipc_conn(window, conn)
+            continue
+
+        handled = False
+        timer = QTimer(conn if isinstance(conn, QObject) else window)
+        timer.setSingleShot(True)
+
+        def finish_async(
+            w: AirPodsManager = window, c: QLocalSocket = conn, t: QTimer = timer
+        ) -> None:
+            nonlocal handled
+            if handled:
+                return
+            handled = True
+            t.stop()
+            _dispatch_ipc_conn(w, c)
+
+        conn.readyRead.connect(finish_async)
+        conn.disconnected.connect(finish_async)
+        timer.timeout.connect(finish_async)
+        timer.start(100)
 
 
 def _single_instance_socket_path() -> str:
@@ -1204,16 +1241,33 @@ def main() -> int:
         probe.disconnectFromServer()
         return 0
 
-    # Remove any stale socket file left behind by an unclean exit before binding
-    QLocalServer.removeServer(server_name)
+    # Guard stale socket cleanup with an advisory PID lock so a slow primary instance isn't clobbered.
+    instance_lock = QLockFile(f"{server_name}.lock")
+    instance_lock.setStaleLockTime(0)
     server = QLocalServer(app)
     server.setSocketOptions(QLocalServer.SocketOption.UserAccessOption)
-    if not server.listen(server_name):
-        log.debug("QLocalServer listen failed: %s", server.errorString())
-        print(f"Warning: single-instance IPC disabled ({server.errorString()})", file=sys.stderr)
+    if instance_lock.tryLock(0):
+        app.aboutToQuit.connect(instance_lock.unlock)
+        QLocalServer.removeServer(server_name)
+        if not server.listen(server_name):
+            log.debug("QLocalServer listen failed: %s", server.errorString())
+            print(f"Warning: single-instance IPC disabled ({server.errorString()})", file=sys.stderr)
+        else:
+            log.debug("QLocalServer listening on %s", server_name)
+            app.aboutToQuit.connect(server.close)
     else:
-        log.debug("QLocalServer listening on %s", server_name)
-        app.aboutToQuit.connect(server.close)
+        log.debug("Another instance holds %s.lock; retrying IPC handoff", server_name)
+        probe.connectToServer(server_name)
+        if probe.waitForConnected(SINGLE_INSTANCE_TIMEOUT_MS):
+            if requested_mode:
+                probe.write(f"MODE:{requested_mode}\n".encode("utf-8"))
+            elif args.cycle_mode:
+                probe.write(b"CYCLE\n")
+            else:
+                probe.write(b"RAISE\n")
+            probe.waitForBytesWritten(SINGLE_INSTANCE_TIMEOUT_MS)
+            probe.disconnectFromServer()
+        return 0
 
     window = AirPodsManager(initial_mode=requested_mode)
     app.setQuitOnLastWindowClosed(window.tray is None or not window.tray.isVisible())
