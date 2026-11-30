@@ -89,11 +89,14 @@ jobs:
           artifact-name: airpods-controller-${{ matrix.arch }}.flatpak
           cache-key: flatpak-builder-${{ matrix.arch }}-${{ hashFiles('io.github.TincaFlorin.airpods-controller.yml') }}
 
+      - name: Archive OSTree repo
+        run: tar -cf "flatpak-repo-${{ matrix.arch }}.tar" -C repo .
+
       - name: Upload OSTree repo artifact
         uses: actions/upload-artifact@v4
         with:
           name: flatpak-repo-${{ matrix.arch }}
-          path: repo/
+          path: flatpak-repo-${{ matrix.arch }}.tar
 
   publish:
     name: Publish Flatpak Repo to GitHub Pages
@@ -116,13 +119,13 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: flatpak-repo-x86_64
-          path: repo-x86_64
+          path: artifacts-x86_64
 
       - name: Download aarch64 repo
         uses: actions/download-artifact@v4
         with:
           name: flatpak-repo-aarch64
-          path: repo-aarch64
+          path: artifacts-aarch64
 
       - name: Merge OSTree repos and generate metadata
         run: |
@@ -130,8 +133,13 @@ jobs:
           REPO_NAME="${GITHUB_REPOSITORY#*/}"
           PAGES_URL="https://${OWNER_LOWER}.github.io/${REPO_NAME}"
 
+          mkdir -p repo-x86_64 repo-aarch64
+          tar -xf artifacts-x86_64/flatpak-repo-x86_64.tar -C repo-x86_64
+          tar -xf artifacts-aarch64/flatpak-repo-aarch64.tar -C repo-aarch64
+
           ostree init --mode=archive --repo=pages-repo
           for src in repo-x86_64 repo-aarch64; do
+            mkdir -p "$src/refs/remotes"
             REFS=$(ostree refs --repo="$src")
             if [ -n "$REFS" ]; then
               ostree pull-local --repo=pages-repo "$src" $REFS
