@@ -99,13 +99,10 @@ jobs:
           path: flatpak-repo-${{ matrix.arch }}.tar
 
   publish:
-    name: Publish Flatpak Repo to GitHub Pages
+    name: Build Flatpak Repo Artifact
     needs: build
     if: github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
     env:
       GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
       GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
@@ -218,11 +215,22 @@ jobs:
           </html>
           HTML
 
+      - name: Verify Pages directory
+        run: ls -la pages-repo/
+
       - name: Upload GitHub Pages artifact
         uses: actions/upload-pages-artifact@v3
         with:
           path: pages-repo/
 
+  deploy:
+    name: Deploy Flatpak Repo to GitHub Pages
+    needs: publish
+    runs-on: ubuntu-24.04
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4
