@@ -294,7 +294,11 @@ class BluetoothTests(unittest.TestCase):
         client._connect_failed.connect(lambda seq, err: failed_events.append((seq, err)))
 
         mock_sock = MagicMock()
-        with patch("bluetooth.socket.socket", return_value=mock_sock):
+        with (
+            patch("bluetooth.socket.AF_BLUETOOTH", 31, create=True),
+            patch("bluetooth.socket.BTPROTO_L2CAP", 0, create=True),
+            patch("bluetooth.socket.socket", return_value=mock_sock),
+        ):
             client._connect_worker("AA:BB:CC:DD:EE:FF", 7)
         mock_sock.settimeout.assert_called_once_with(bluetooth.SOCKET_TIMEOUT_SEC)
         mock_sock.connect.assert_called_once_with(("AA:BB:CC:DD:EE:FF", protocol.AAP_PSM))
@@ -303,7 +307,11 @@ class BluetoothTests(unittest.TestCase):
 
         failing_sock = MagicMock()
         failing_sock.connect.side_effect = OSError("Host is down")
-        with patch("bluetooth.socket.socket", return_value=failing_sock):
+        with (
+            patch("bluetooth.socket.AF_BLUETOOTH", 31, create=True),
+            patch("bluetooth.socket.BTPROTO_L2CAP", 0, create=True),
+            patch("bluetooth.socket.socket", return_value=failing_sock),
+        ):
             client._connect_worker("AA:BB:CC:DD:EE:FF", 8)
         failing_sock.close.assert_called_once()
         self.assertEqual(failed_events, [(8, "Host is down")])
