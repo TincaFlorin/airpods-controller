@@ -48,6 +48,7 @@ from desktop import (
 from protocol import (
     APP_VERSION,
     CONVERSATION_PACKETS,
+    EAR_IN_CASE,
     EAR_IN_EAR,
     EAR_OUT_OF_EAR,
     MODE_NAMES,
@@ -70,7 +71,12 @@ log = logging.getLogger("airpods.main")
 
 APP_ID = "io.github.TincaFlorin.airpods-controller"
 _HERE = Path(__file__).resolve().parent
-ICON_PATH = _HERE / "airpods.svg" if (_HERE / "airpods.svg").is_file() else _HERE.parent / "airpods.svg"
+_ICON_CANDIDATES = (
+    _HERE / "airpods.svg",
+    _HERE.parent / "airpods.svg",
+    Path(f"/app/share/icons/hicolor/scalable/apps/{APP_ID}.svg"),
+)
+ICON_PATH = next((p for p in _ICON_CANDIDATES if p.is_file()), _HERE.parent / "airpods.svg")
 SINGLE_INSTANCE_TIMEOUT_MS = 200
 MAX_IPC_PAYLOAD_BYTES = 4096
 BLE_CASE_FALLBACK_TIMEOUT_MS = 12000
@@ -275,11 +281,16 @@ class AirPodsManager(QWidget):
 
     @staticmethod
     def _load_app_icon() -> QIcon:
-        """Load the desktop theme icon for APP_ID, falling back to the local SVG asset."""
+        """Load the desktop theme icon for APP_ID, falling back to local or Flatpak SVG assets."""
         icon = QIcon.fromTheme(APP_ID)
-        if icon.isNull() and ICON_PATH.exists():
-            icon = QIcon(str(ICON_PATH))
-        return icon
+        if not icon.isNull():
+            return icon
+        for candidate in (ICON_PATH, *_ICON_CANDIDATES):
+            if candidate.is_file():
+                file_icon = QIcon(str(candidate))
+                if not file_icon.isNull():
+                    return file_icon
+        return QIcon.fromTheme("audio-headphones")
 
     def _build_ui(self) -> None:
         """Construct the device selector, battery cards, listening-mode buttons, and options."""
@@ -421,6 +432,7 @@ class AirPodsManager(QWidget):
         self.tray.activated.connect(self._on_tray_activated)
         self.tray.show()
         self._update_tray_tooltip()
+        log.debug("System tray icon initialized (icon_null=%s)", self._app_icon.isNull())
 
     def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
         if reason in (

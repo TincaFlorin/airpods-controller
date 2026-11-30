@@ -513,3 +513,5 @@ class BLEBatteryWatcher(QObject):
             if model_id is not None:
                 self.model_detected.emit(model_id)
             self.battery_received.emit(pods)
+        elif raw and log.isEnabledFor(logging.DEBUG):
+            log.debug("Unmatched Apple BLE frame (rssi=%d, len=%d): %s", rssi, len(raw), raw.hex(" "))

@@ -1036,7 +1036,35 @@ class AppIntegrationTests(unittest.TestCase):
             mock_ble_start.reset_mock()
             mock_ble_stop.reset_mock()
 
+            # Both buds discharging with Case (0, DISCONNECTED) checks EAR_IN_CASE without crashing
+            w._last_ears = (protocol.EAR_IN_EAR, protocol.EAR_IN_EAR)
+            w._update_battery(
+                {
+                    protocol.POD_LEFT: (78, protocol.STATUS_DISCHARGING),
+                    protocol.POD_RIGHT: (85, protocol.STATUS_DISCHARGING),
+                    protocol.POD_CASE: (0, protocol.STATUS_DISCONNECTED),
+                }
+            )
+            self.assertFalse(w._waiting_for_ble_case)
+
+            # Non-charging bud with EAR_IN_CASE still triggers BLE case fallback
+            mock_ble_start.reset_mock()
+            w._last_ears = (protocol.EAR_IN_EAR, protocol.EAR_IN_CASE)
+            w._update_battery(
+                {
+                    protocol.POD_LEFT: (78, protocol.STATUS_DISCHARGING),
+                    protocol.POD_RIGHT: (85, protocol.STATUS_DISCHARGING),
+                    protocol.POD_CASE: (0, protocol.STATUS_DISCONNECTED),
+                }
+            )
+            self.assertTrue(w._waiting_for_ble_case)
+            mock_ble_start.assert_called_once()
+            w._stop_ble_case_fallback()
+            w._last_case = None
+
             # Single bud inserted: L2CAP reports Right charging and Case (255, DISCONNECTED)
+            mock_ble_start.reset_mock()
+            mock_ble_stop.reset_mock()
             w._update_battery(
                 {
                     protocol.POD_LEFT: (83, protocol.STATUS_DISCHARGING),
@@ -1071,6 +1099,13 @@ class AppIntegrationTests(unittest.TestCase):
         w._shutdown_resources()
         s_dev.close()
         w.deleteLater()
+
+        # Icon loader falls back to SVG asset even when system theme icon is null (Flatpak sandbox)
+        from PySide6.QtGui import QIcon
+
+        with patch("main.QIcon.fromTheme", return_value=QIcon()):
+            icon = main.AirPodsManager._load_app_icon()
+        self.assertFalse(icon.isNull())
 
     def test_system_color_scheme_palette_sync(self) -> None:
         from PySide6.QtCore import Qt
