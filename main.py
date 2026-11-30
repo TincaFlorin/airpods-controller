@@ -1,12 +1,12 @@
-"""AirPods KDE Controller — GUI entry point, tray integration, settings, and IPC.
+"""AirPods Controller — GUI entry point, tray integration, settings, and IPC.
 
 System resources managed by this module:
 - Application icon resource: system theme icon for `APP_ID` with fallback to `airpods.svg`.
 - System tray icon (`QSystemTrayIcon`) for background running, tooltips, and quick mode switching.
-- Persistent user settings (`QSettings` -> `~/.config/AirPods KDE Controller/AirPods Manager.conf`)
+- Persistent user settings (`QSettings` -> `~/.config/AirPods Controller/AirPods Controller.conf`)
   storing listening mode per MAC, window geometry, and user preferences.
 - Single-instance local IPC socket (`QLocalServer` / `QLocalSocket`) at
-  `$XDG_RUNTIME_DIR/airpods-kde-controller-<uid>` supporting window raise and CLI mode commands.
+  `$XDG_RUNTIME_DIR/airpods-controller-<uid>` supporting window raise and CLI mode commands.
 """
 
 import argparse
@@ -61,7 +61,7 @@ from protocol import (
     get_airpods_model,
 )
 
-APP_ID = "io.github.TincaFlorin.AirPodsManager"
+APP_ID = "io.github.TincaFlorin.AirPodsController"
 ICON_PATH = Path(__file__).resolve().parent / "airpods.svg"
 SINGLE_INSTANCE_TIMEOUT_MS = 200
 LOW_BATTERY_THRESHOLD = 20
@@ -210,10 +210,10 @@ class AirPodsManager(QWidget):
         super().__init__()
         self._app_icon = self._load_app_icon()
         self.setWindowIcon(self._app_icon)
-        self.setWindowTitle("AirPods KDE Controller")
+        self.setWindowTitle("AirPods Controller")
 
-        # Resource: INI config in ~/.config/AirPods KDE Controller/AirPods Manager.conf
-        self.settings = QSettings("AirPods KDE Controller", "AirPods Manager")
+        # Resource: INI config in ~/.config/AirPods Controller/AirPods Controller.conf
+        self.settings = QSettings("AirPods Controller", "AirPods Controller")
         self._has_battery = False
         self._last_case: tuple[int, int] | None = None
         self._last_pods: dict[int, tuple[int, int]] = {}
@@ -451,7 +451,7 @@ class AirPodsManager(QWidget):
             batt_text = " | ".join(parts)
         else:
             batt_text = self.batt_lbl.text()
-        self.tray.setToolTip(f"AirPods Manager ({mode_text})\n{batt_text}")
+        self.tray.setToolTip(f"AirPods Controller ({mode_text})\n{batt_text}")
 
     def _read_bool_setting(self, key: str, default: bool) -> bool:
         val = self.settings.value(key, default)
@@ -906,12 +906,12 @@ def _handle_ipc_connections(window: AirPodsManager, server: QLocalServer) -> Non
 def _single_instance_socket_path() -> str:
     """Return the per-user QLocalServer socket path inside XDG_RUNTIME_DIR."""
     runtime_dir = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.RuntimeLocation)
-    base_name = f"airpods-kde-controller-{os.getuid()}"
+    base_name = f"airpods-controller-{os.getuid()}"
     return os.path.join(runtime_dir, base_name) if runtime_dir else base_name
 
 
 def _parse_args(argv: list[str]) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="AirPods KDE Controller")
+    parser = argparse.ArgumentParser(description="AirPods Controller")
     parser.add_argument(
         "--mode",
         choices=list(MODE_LOOKUP.keys()),
@@ -933,12 +933,12 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
 
 
 def main() -> int:
-    """Start the AirPods Manager GUI, or send IPC commands to the existing instance."""
+    """Start the AirPods Controller GUI, or send IPC commands to the existing instance."""
     args = _parse_args(sys.argv[1:])
     requested_mode = MODE_LOOKUP.get(args.mode) if args.mode else None
 
     app = QApplication(sys.argv)
-    app.setApplicationName("AirPods Manager")
+    app.setApplicationName("AirPods Controller")
     app.setDesktopFileName(APP_ID)
 
     # Resource: Local UNIX domain socket used to enforce a single running GUI instance & CLI IPC

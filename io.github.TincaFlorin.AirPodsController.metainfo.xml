@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.TincaFlorin.AirPodsController</id>
+  <name>AirPods Controller</name>
+  <summary>Control AirPods listening modes and monitor battery on Linux</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+
+  <description>
+    <p>
+      AirPods Controller is a lightweight PySide6 (Qt6) desktop utility and headless CLI for
+      Linux that manages Apple AirPods over Bluetooth Classic L2CAP (AAP) and BLE Proximity
+      Pairing.
+    </p>
+    <ul>
+      <li>Switch Noise Control modes (Off, ANC, Transparency, Adaptive) and toggle Conversation Awareness</li>
+      <li>Automatic AirPods generation detection and capability gating across AirPods 1–4, Pro 1–3, and Max</li>
+      <li>Left, Right, and Case battery cards with charging indicators and low-battery alerts (≤20%)</li>
+      <li>System tray integration with quick mode switching, MPRIS2 auto-pause on ear removal, and autostart</li>
+      <li>Headless CLI (airpods-cli) with JSON output and live event streaming</li>
+    </ul>
+  </description>
+
+  <launchable type="desktop-id">io.github.TincaFlorin.AirPodsController.desktop</launchable>
+
+  <url type="homepage">https://github.com/TincaFlorin/airpods-controller</url>
+  <url type="bugtracker">https://github.com/TincaFlorin/airpods-controller/issues</url>
+  <url type="vcs-browser">https://github.com/TincaFlorin/airpods-controller</url>
+
+  <developer id="io.github.tincaflorin.dev">
+    <name>Tinca Florin</name>
+  </developer>
+
+  <content_rating type="oars-1.1" />
+
+  <releases>
+    <release version="0.1.0" date="2026-11-30">
+      <description>
+        <p>
+          Initial release with L2CAP AAP mode switching, multi-generation capability gating,
+          battery cards, system tray integration, MPRIS2 ear-detection auto-pause, and
+          headless CLI support.
+        </p>
+      </description>
+    </release>
+  </releases>
+</component>

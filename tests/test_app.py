@@ -1,5 +1,9 @@
 """Offline unit tests for protocol parsing, Bluetooth transport, desktop helpers, and GUI."""
 
+import ast
+import contextlib
+import io
+import json
 import os
 import socket
 import tempfile
@@ -14,6 +18,7 @@ from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import QApplication
 
 import bluetooth
+import cli
 import desktop
 import main
 import protocol
@@ -321,7 +326,7 @@ class DesktopTests(unittest.TestCase):
                 os.environ["XDG_CONFIG_HOME"] = tmp
                 self.assertEqual(
                     desktop.autostart_desktop_path(),
-                    Path(tmp) / "autostart" / "airpods-manager.desktop",
+                    Path(tmp) / "autostart" / "airpods-controller.desktop",
                 )
             finally:
                 if prev is None:
@@ -329,7 +334,7 @@ class DesktopTests(unittest.TestCase):
                 else:
                     os.environ["XDG_CONFIG_HOME"] = prev
 
-            entry_path = Path(tmp) / "autostart" / "airpods-manager.desktop"
+            entry_path = Path(tmp) / "autostart" / "airpods-controller.desktop"
             self.assertFalse(desktop.is_autostart_enabled(entry_path))
             desktop.set_autostart_enabled(
                 True,
@@ -554,12 +559,12 @@ class AppIntegrationTests(unittest.TestCase):
         with patch("main.QStandardPaths.writableLocation", return_value="/run/user/1000"):
             self.assertEqual(
                 main._single_instance_socket_path(),
-                f"/run/user/1000/airpods-kde-controller-{os.getuid()}",
+                f"/run/user/1000/airpods-controller-{os.getuid()}",
             )
         with patch("main.QStandardPaths.writableLocation", return_value=""):
             self.assertEqual(
                 main._single_instance_socket_path(),
-                f"airpods-kde-controller-{os.getuid()}",
+                f"airpods-controller-{os.getuid()}",
             )
 
     def test_device_selection_and_refresh(self) -> None:
@@ -714,7 +719,7 @@ class AppIntegrationTests(unittest.TestCase):
         w._update_battery({protocol.POD_LEFT: (80, protocol.STATUS_DISCHARGING)})
         mock_tray.setToolTip.assert_called()
         tooltip = mock_tray.setToolTip.call_args[0][0]
-        self.assertIn("AirPods Manager (Transparency)", tooltip)
+        self.assertIn("AirPods Controller (Transparency)", tooltip)
         self.assertIn("L: 80%", tooltip)
 
         w.show()
@@ -812,6 +817,143 @@ class AppIntegrationTests(unittest.TestCase):
         self.assertEqual(w.mode_lbl.text(), "Mode: Not supported (AirPods (1st Gen))")
         w._shutdown_resources()
         w.deleteLater()
+
+
+class CLITests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._prev_quit_on_last = _APP.quitOnLastWindowClosed()
+        _APP.setQuitOnLastWindowClosed(False)
+        _APP.processEvents()
+
+    def tearDown(self) -> None:
+        _APP.processEvents()
+        _APP.setQuitOnLastWindowClosed(self._prev_quit_on_last)
+
+    def test_cli_does_not_import_widgets_and_resolves_target(self) -> None:
+        tree = ast.parse(Path(cli.__file__).read_text(encoding="utf-8"))
+        imported: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                imported.update(alias.name for alias in node.names)
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                imported.add(node.module)
+        self.assertFalse(any("QtWidgets" in mod or "QtGui" in mod for mod in imported))
+        self.assertNotIn("main", imported)
+
+        devices = [
+            ("11:22:33:44:55:66", "Keyboard"),
+            ("AA:BB:CC:DD:EE:FF", "Florin's AirPods"),
+        ]
+        self.assertEqual(
+            cli.resolve_target_device(None, devices=devices),
+            ("AA:BB:CC:DD:EE:FF", "Florin's AirPods"),
+        )
+        self.assertEqual(
+            cli.resolve_target_device("11:22:33:44:55:66", devices=devices),
+            ("11:22:33:44:55:66", "Keyboard"),
+        )
+        self.assertIsNone(cli.resolve_target_device("invalid-mac", devices=devices))
+        self.assertIsNone(cli.resolve_target_device(None, devices=[]))
+
+    def test_cli_devices_json_and_text(self) -> None:
+        stdout = io.StringIO()
+        with (
+            patch("cli.list_paired_devices", return_value=[("AA:BB:CC:DD:EE:FF", "My AirPods")]),
+            patch("cli.get_device_product_id", return_value=0x2024),
+            contextlib.redirect_stdout(stdout),
+        ):
+            code = cli.run_cli(["--json", "devices"])
+        self.assertEqual(code, 0)
+        parsed = json.loads(stdout.getvalue())
+        self.assertEqual(
+            parsed,
+            [
+                {
+                    "mac": "AA:BB:CC:DD:EE:FF",
+                    "name": "My AirPods",
+                    "product_id": "0x2024",
+                    "model": "AirPods Pro 2 (USB-C)",
+                }
+            ],
+        )
+
+    def test_cli_status_mode_cycle_and_generation_gating(self) -> None:
+        # 1. status --json over simulated L2CAP socketpair
+        s_app, s_dev = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        s_app.setblocking(False)
+        client1 = bluetooth.L2CAPClient()
+
+        def fake_connect_to(mac: str, force: bool = False) -> None:
+            client1._on_connected(client1._connect_seq, s_app)
+            s_dev.recv(1024)
+            s_dev.send(
+                b"\x04\x00\x04\x00\x04\x00\x03"
+                b"\x04\x00\x50\x02\x00"
+                b"\x02\x00\x5a\x01\x00"
+                b"\x08\x00\x32\x02\x00"
+            )
+            s_dev.send(protocol.MODE_PACKETS["Transparency"])
+            s_dev.send(b"\x04\x00\x04\x00\x06\x00\x00\x01")
+            s_dev.send(protocol.CONVERSATION_PACKETS[True])
+            QTimer.singleShot(10, client1._on_data)
+
+        stdout = io.StringIO()
+        with (
+            patch("cli.list_paired_devices", return_value=[("AA:BB:CC:DD:EE:FF", "AirPods Pro")]),
+            patch("cli.get_device_product_id", return_value=0x2024),
+            patch.object(client1, "connect_to", side_effect=fake_connect_to),
+            contextlib.redirect_stdout(stdout),
+        ):
+            code = cli.run_cli(["--json", "--timeout", "2", "status"], client_factory=lambda: client1)
+        s_dev.close()
+        self.assertEqual(code, 0)
+        status_data = json.loads(stdout.getvalue())
+        self.assertEqual(status_data["model"], "AirPods Pro 2 (USB-C)")
+        self.assertEqual(status_data["mode"], "Transparency")
+        self.assertEqual(status_data["battery"]["left"]["level"], 80)
+        self.assertTrue(status_data["battery"]["right"]["charging"])
+        self.assertEqual(status_data["ear_detection"]["secondary"], "out_of_ear")
+        self.assertTrue(status_data["conversation_awareness"])
+
+        # 2. Unsupported mode/conversation rejected cleanly for AirPods Pro 1 (0x200E)
+        stderr = io.StringIO()
+        with (
+            patch("cli.list_paired_devices", return_value=[("AA:BB:CC:DD:EE:FF", "AirPods Pro 1")]),
+            patch("cli.get_device_product_id", return_value=0x200E),
+            contextlib.redirect_stderr(stderr),
+        ):
+            code_mode = cli.run_cli(["mode", "adaptive"])
+            code_conv = cli.run_cli(["conversation", "on"])
+        self.assertEqual(code_mode, 1)
+        self.assertEqual(code_conv, 1)
+        self.assertIn("not supported", stderr.getvalue())
+
+        # 3. cycle skips Adaptive on AirPods Pro 1 (Transparency -> Off)
+        s_app2, s_dev2 = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        s_app2.setblocking(False)
+        client2 = bluetooth.L2CAPClient()
+
+        def fake_connect_cycle(mac: str, force: bool = False) -> None:
+            client2._on_connected(client2._connect_seq, s_app2)
+            s_dev2.recv(1024)
+            s_dev2.send(protocol.MODE_PACKETS["Transparency"])
+            QTimer.singleShot(10, client2._on_data)
+
+        stdout2 = io.StringIO()
+        with (
+            patch("cli.list_paired_devices", return_value=[("AA:BB:CC:DD:EE:FF", "AirPods Pro 1")]),
+            patch("cli.get_device_product_id", return_value=0x200E),
+            patch.object(client2, "connect_to", side_effect=fake_connect_cycle),
+            contextlib.redirect_stdout(stdout2),
+        ):
+            code_cycle = cli.run_cli(
+                ["--json", "--timeout", "2", "cycle"],
+                client_factory=lambda: client2,
+            )
+        self.assertEqual(code_cycle, 0)
+        self.assertEqual(s_dev2.recv(1024), protocol.MODE_PACKETS["Off"])
+        self.assertEqual(json.loads(stdout2.getvalue())["mode"], "Off")
+        s_dev2.close()
 
 
 if __name__ == "__main__":

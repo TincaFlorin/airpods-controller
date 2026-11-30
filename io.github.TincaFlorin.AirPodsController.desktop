@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=AirPods Controller
+Comment=Control AirPods ANC modes and view battery
+Exec=airpods-controller
+Icon=io.github.TincaFlorin.AirPodsController
+Terminal=false
+Categories=AudioVideo;
+StartupWMClass=io.github.TincaFlorin.AirPodsController

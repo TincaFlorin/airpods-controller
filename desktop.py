@@ -1,11 +1,11 @@
-"""Linux/KDE desktop integrations: MPRIS2 media control, notifications, and XDG autostart.
+"""Linux desktop integrations: MPRIS2 media control, notifications, and XDG autostart.
 
 System resources managed by this module:
 - Session D-Bus (`QDBusConnection.sessionBus()`) for querying and pausing/resuming active
   `org.mpris.MediaPlayer2.*` media players on ear-detection changes.
 - `notify-send` subprocess fallback for desktop notifications when no `QSystemTrayIcon`
   is visible.
-- XDG autostart `.desktop` entry (`$XDG_CONFIG_HOME/autostart/airpods-manager.desktop`).
+- XDG autostart `.desktop` entry (`$XDG_CONFIG_HOME/autostart/airpods-controller.desktop`).
 """
 
 import os
@@ -23,7 +23,7 @@ def autostart_desktop_path() -> Path:
     """Return the XDG autostart desktop entry path for the current user."""
     config_home = os.environ.get("XDG_CONFIG_HOME")
     base = Path(config_home) if config_home else Path.home() / ".config"
-    return base / "autostart" / "airpods-manager.desktop"
+    return base / "autostart" / "airpods-controller.desktop"
 
 
 def is_autostart_enabled(path: Path | None = None) -> bool:
@@ -50,7 +50,7 @@ def set_autostart_enabled(
         [
             "[Desktop Entry]",
             "Type=Application",
-            "Name=AirPods Manager",
+            "Name=AirPods Controller",
             "Comment=Control AirPods ANC modes and view battery",
             f'Exec="{python_exe}" "{script_path}" --tray',
             f"Path={script_path.parent}",
@@ -58,7 +58,6 @@ def set_autostart_enabled(
             "Terminal=false",
             "Categories=Utility;AudioVideo;",
             "StartupWMClass=airpods",
-            "X-KDE-autostart-phase=2",
             "",
         ]
     )
@@ -69,7 +68,7 @@ def send_desktop_notification(title: str, body: str, icon_name: str = "audio-hea
     """Send a desktop notification via `notify-send` as a fallback when tray popups are unavailable."""
     try:
         subprocess.Popen(
-            ["notify-send", "-a", "AirPods Manager", "-i", icon_name, title, body],
+            ["notify-send", "-a", "AirPods Controller", "-i", icon_name, title, body],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
