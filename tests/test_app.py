@@ -781,6 +781,10 @@ class AppIntegrationTests(unittest.TestCase):
             "L: Disconnected",
         )
         self.assertEqual(
+            main.AirPodsManager._format_pod_status("Case", (0, protocol.STATUS_DISCONNECTED)),
+            "Case: Disconnected",
+        )
+        self.assertEqual(
             main.AirPodsManager._format_pod_status("L", (50, protocol.STATUS_DISCONNECTED)),
             "L: 50% (Disconnected)",
         )
@@ -1018,6 +1022,54 @@ class AppIntegrationTests(unittest.TestCase):
         self.assertEqual(w.device_model_lbl.text(), "Model: AirPods (1st Gen)")
         self.assertEqual(w.mode_lbl.text(), "Mode: Not supported (AirPods (1st Gen))")
         w._shutdown_resources()
+        w.deleteLater()
+
+    def test_ble_case_fallback_when_single_bud_inserted_over_l2cap(self) -> None:
+        w = self._new_window(product_id=0x2014)
+        s_app, s_dev = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        s_app.setblocking(False)
+        with patch.object(w.ble_watcher, "start") as mock_ble_start, patch.object(
+            w.ble_watcher, "stop"
+        ) as mock_ble_stop:
+            w.l2cap._on_connected(w.l2cap._connect_seq, s_app)
+            s_dev.recv(1024)
+            mock_ble_start.reset_mock()
+            mock_ble_stop.reset_mock()
+
+            # Single bud inserted: L2CAP reports Right charging and Case (255, DISCONNECTED)
+            w._update_battery(
+                {
+                    protocol.POD_LEFT: (83, protocol.STATUS_DISCHARGING),
+                    protocol.POD_RIGHT: (91, protocol.STATUS_CHARGING),
+                    protocol.POD_CASE: (255, protocol.STATUS_DISCONNECTED),
+                }
+            )
+            self.assertTrue(w._waiting_for_ble_case)
+            mock_ble_start.assert_called_once()
+
+            # Mismatched AirPods model BLE frame (0x200E != 0x2014) is ignored while L2CAP is active
+            other_info = MagicMock()
+            other_info.rssi.return_value = -50
+            other_info.manufacturerData.return_value = b"\x07\x19\x01\x0e\x20\x20\x11\x25" + b"\x00" * 19
+            w.ble_watcher._on_device(other_info)
+            self.assertTrue(w._waiting_for_ble_case)
+            self.assertIsNone(w._last_case)
+
+            # Matching Pro 2 (0x2014 -> bytes 0x14, 0x20) BLE frame fills Case without overwriting L/R
+            match_info = MagicMock()
+            match_info.rssi.return_value = -48
+            match_info.manufacturerData.return_value = b"\x07\x19\x01\x14\x20\x20\x56\x49" + b"\x00" * 19
+            w.ble_watcher._on_device(match_info)
+            self.assertFalse(w._waiting_for_ble_case)
+            mock_ble_stop.assert_called_once()
+            self.assertEqual(w._last_case, (90, protocol.STATUS_CHARGING))
+            self.assertEqual(w._pod_labels[protocol.POD_LEFT].text(), "83%")
+            self.assertIn("91% ⚡", w._pod_labels[protocol.POD_RIGHT].text())
+            self.assertIn("90% ⚡", w._pod_labels[protocol.POD_CASE].text())
+            self.assertNotIn("(BLE)", w.batt_lbl.text())
+
+        w._shutdown_resources()
+        s_dev.close()
         w.deleteLater()
 
     def test_system_color_scheme_palette_sync(self) -> None:

@@ -73,6 +73,7 @@ _HERE = Path(__file__).resolve().parent
 ICON_PATH = _HERE / "airpods.svg" if (_HERE / "airpods.svg").is_file() else _HERE.parent / "airpods.svg"
 SINGLE_INSTANCE_TIMEOUT_MS = 200
 MAX_IPC_PAYLOAD_BYTES = 4096
+BLE_CASE_FALLBACK_TIMEOUT_MS = 12000
 NO_DEVICE_PLACEHOLDER = "No paired devices found"
 LOW_BATTERY_THRESHOLD = 20
 LOW_BATTERY_RESET_THRESHOLD = 25
@@ -251,6 +252,10 @@ class AirPodsManager(QWidget):
         self.ble_watcher = BLEBatteryWatcher(self)
         self.ble_watcher.battery_received.connect(self._on_ble_battery)
         self.ble_watcher.model_detected.connect(self._on_ble_model_detected)
+        self._waiting_for_ble_case = False
+        self._ble_case_timer = QTimer(self)
+        self._ble_case_timer.setSingleShot(True)
+        self._ble_case_timer.timeout.connect(self._stop_ble_case_fallback)
 
         self._build_ui()
         self.tray: QSystemTrayIcon | None = None
@@ -625,7 +630,27 @@ class AirPodsManager(QWidget):
             self.batt_lbl.setText("Connecting...")
         self.l2cap.connect_to(mac, force=force)
 
+    def _start_ble_case_fallback(self) -> None:
+        """Temporarily run BLE scanning when a bud is in-case while L2CAP reports Case disconnected."""
+        if self._waiting_for_ble_case or not self._model.has_case:
+            return
+        self._waiting_for_ble_case = True
+        log.debug("Starting BLE case fallback scan (L2CAP case battery unavailable)")
+        self._ble_case_timer.start(BLE_CASE_FALLBACK_TIMEOUT_MS)
+        self.ble_watcher.start()
+
+    def _stop_ble_case_fallback(self) -> None:
+        """Stop temporary BLE case fallback scanning while preserving normal disconnected scanning."""
+        self._ble_case_timer.stop()
+        if not self._waiting_for_ble_case:
+            return
+        self._waiting_for_ble_case = False
+        log.debug("Stopping BLE case fallback scan")
+        if self.l2cap.is_connected():
+            self.ble_watcher.stop()
+
     def _on_l2cap_connected(self) -> None:
+        self._stop_ble_case_fallback()
         self.ble_watcher.stop()  # L2CAP provides 1% precision, so BLE scanning is not needed
         self._sync_control_availability()
         self._set_active_mode(self._current_mode)
@@ -645,6 +670,7 @@ class AirPodsManager(QWidget):
                 )
 
     def _on_l2cap_disconnected(self) -> None:
+        self._stop_ble_case_fallback()
         self._has_battery = False
         self._last_ears = None
         self.mpris.clear()
@@ -660,8 +686,30 @@ class AirPodsManager(QWidget):
     def _on_ble_battery(self, pods: dict[int, tuple[int, int]]) -> None:
         if not self.l2cap.is_connected():
             self._update_battery(pods, is_ble=True)
+            return
+        if not self._waiting_for_ble_case or not self._model.has_case:
+            return
+        ble_pid = self.ble_watcher.last_model_id
+        if self._model.product_id is not None and ble_pid is not None and ble_pid != self._model.product_id:
+            log.debug(
+                "Ignoring BLE case frame for mismatched model 0x%04X (expected 0x%04X)",
+                ble_pid,
+                self._model.product_id,
+            )
+            return
+        case_entry = pods.get(POD_CASE)
+        if case_entry is None or case_entry[1] == STATUS_DISCONNECTED or case_entry[0] > 100:
+            return
+        log.debug("Resolved Case battery from BLE fallback while L2CAP connected: %s", case_entry)
+        self._last_case = case_entry
+        self._stop_ble_case_fallback()
+        if self._last_pods:
+            updated = dict(self._last_pods)
+            updated[POD_CASE] = case_entry
+            self._render_battery_pods(updated, is_ble=self._last_battery_is_ble)
 
     def _reset_battery_state(self) -> None:
+        self._stop_ble_case_fallback()
         self._has_battery = False
         self._last_case = None
         self._last_pods = {}
@@ -800,7 +848,7 @@ class AirPodsManager(QWidget):
             return f"{name}: ?%"
         level, status = entry
         if status == STATUS_DISCONNECTED or level > 100:
-            return f"{name}: {level}% (Disconnected)" if level <= 100 else f"{name}: Disconnected"
+            return f"{name}: Disconnected" if (level > 100 or level == 0) else f"{name}: {level}% (Disconnected)"
         if status == STATUS_CHARGING:
             return f'{name}: <span style="color: #22c55e;">{level}% ⚡</span>'
         return f"{name}: {level}%"
@@ -857,40 +905,58 @@ class AirPodsManager(QWidget):
         else:
             send_desktop_notification(title, body)
 
-    def _update_battery(self, pods: dict[int, tuple[int, int]], is_ble: bool = False) -> None:
-        """Render battery levels for Left/Right/Case or single-unit AirPods Max."""
-        self._has_battery = True
-        self._last_battery_is_ble = is_ble
+    def _render_battery_pods(self, resolved_pods: dict[int, tuple[int, int] | None], is_ble: bool) -> None:
+        """Render resolved pod entries to labels, cards, low-battery alerts, and tray tooltip."""
         suffix = " (BLE)" if is_ble else ""
-
         if self._model.is_single_battery:
-            single_entry = pods.get(POD_SINGLE) or pods.get(POD_RIGHT) or pods.get(POD_LEFT)
+            single_entry = resolved_pods.get(POD_SINGLE)
             self._last_pods = {POD_SINGLE: single_entry} if single_entry is not None else {}
             self.batt_lbl.setText(self._format_pod_status("Headphones", single_entry) + suffix)
         else:
-            case_entry = pods.get(POD_CASE)
-            if case_entry is not None and case_entry[1] != STATUS_DISCONNECTED and case_entry[0] <= 100:
-                self._last_case = case_entry
-            elif self._last_case is not None:
-                # The case has no Bluetooth radio of its own; keep its last known level when buds are removed.
-                case_entry = (self._last_case[0], STATUS_DISCHARGING)
-
-            resolved_pods = {
-                POD_LEFT: pods.get(POD_LEFT),
-                POD_RIGHT: pods.get(POD_RIGHT),
-                POD_CASE: case_entry,
-            }
             self._last_pods = {k: v for k, v in resolved_pods.items() if v is not None}
             parts = [
-                self._format_pod_status("L", resolved_pods[POD_LEFT]),
-                self._format_pod_status("R", resolved_pods[POD_RIGHT]),
-                self._format_pod_status("Case", resolved_pods[POD_CASE]),
+                self._format_pod_status("L", resolved_pods.get(POD_LEFT)),
+                self._format_pod_status("R", resolved_pods.get(POD_RIGHT)),
+                self._format_pod_status("Case", resolved_pods.get(POD_CASE)),
             ]
             self.batt_lbl.setText(" | ".join(parts) + suffix)
 
         self._update_pod_cards(self._last_pods)
         self._check_low_battery(self._last_pods)
         self._update_tray_tooltip()
+
+    def _update_battery(self, pods: dict[int, tuple[int, int]], is_ble: bool = False) -> None:
+        """Render battery levels for Left/Right/Case or single-unit AirPods Max."""
+        self._has_battery = True
+        self._last_battery_is_ble = is_ble
+
+        if self._model.is_single_battery:
+            single_entry = pods.get(POD_SINGLE) or pods.get(POD_RIGHT) or pods.get(POD_LEFT)
+            self._render_battery_pods({POD_SINGLE: single_entry}, is_ble=is_ble)
+            return
+
+        case_entry = pods.get(POD_CASE)
+        if case_entry is not None and case_entry[1] != STATUS_DISCONNECTED and case_entry[0] <= 100:
+            self._last_case = case_entry
+            self._stop_ble_case_fallback()
+        else:
+            if not is_ble and self.l2cap.is_connected():
+                bud_in_case = any(
+                    entry is not None and entry[1] == STATUS_CHARGING
+                    for entry in (pods.get(POD_LEFT), pods.get(POD_RIGHT))
+                ) or (self._last_ears is not None and EAR_IN_CASE in self._last_ears)
+                if bud_in_case:
+                    self._start_ble_case_fallback()
+            if self._last_case is not None:
+                # The case has no Bluetooth radio of its own; keep its last known level when buds are removed.
+                case_entry = (self._last_case[0], STATUS_DISCHARGING)
+
+        resolved_pods = {
+            POD_LEFT: pods.get(POD_LEFT),
+            POD_RIGHT: pods.get(POD_RIGHT),
+            POD_CASE: case_entry,
+        }
+        self._render_battery_pods(resolved_pods, is_ble=is_ble)
 
     def handle_ipc_command(self, cmd: str) -> None:
         """Execute a command received from a secondary CLI invocation over `QLocalServer`."""
@@ -908,6 +974,7 @@ class AirPodsManager(QWidget):
     def _shutdown_resources(self) -> None:
         """Stop Bluetooth timers/sockets, hide tray icon, and persist window geometry."""
         self._save_geometry()
+        self._stop_ble_case_fallback()
         self.ble_watcher.stop()
         self.l2cap.close()
         if self.tray is not None:

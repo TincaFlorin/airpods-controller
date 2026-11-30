@@ -450,6 +450,7 @@ class BLEBatteryWatcher(QObject):
     def __init__(self, parent: QObject | None = None):
         super().__init__(parent)
         self._enabled = False
+        self.last_model_id: int | None = None
         # Resource: Qt Bluetooth LE discovery agent (stopped when L2CAP connects to save radio/CPU)
         self._agent = QBluetoothDeviceDiscoveryAgent(self)
         self._agent.setLowEnergyDiscoveryTimeout(BLE_SCAN_TIMEOUT_MS)
@@ -500,6 +501,7 @@ class BLEBatteryWatcher(QObject):
         pods = parse_ble_battery(raw)
         if pods is not None:
             model_id = parse_ble_model_id(raw)
+            self.last_model_id = model_id
             if log.isEnabledFor(logging.DEBUG):
                 log.debug(
                     "Parsed BLE frame (rssi=%d, model=%s, pods=%s): %s",
