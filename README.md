@@ -83,7 +83,7 @@ flatpak run --command=airpods-cli io.github.TincaFlorin.airpods-controller watch
 - `-t SECONDS`, `--timeout SECONDS` — Connection/response timeout in seconds (default: `5.0`).
 - `--json` — Print machine-readable JSON (or newline-delimited JSON for `watch`).
 - `-d`, `--debug` — Print verbose Bluetooth, L2CAP, BLE, D-Bus, and Qt debug logs to stderr (or set `AIRPODS_DEBUG=1`).
-- `-v`, `--version` — Print the application version (`0.1.1`) and exit.
+- `-v`, `--version` — Print the application version (`0.1.2`) and exit.
 
 </details>
 

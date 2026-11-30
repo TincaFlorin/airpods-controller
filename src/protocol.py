@@ -11,7 +11,7 @@ import os
 import re
 import sys
 
-APP_VERSION = "0.1.1"
+APP_VERSION = "0.1.2"
 DEBUG_ENV_VAR = "AIRPODS_DEBUG"
 QT_DEBUG_RULES = "qt.bluetooth*=true\nqt.dbus*=true"
 
