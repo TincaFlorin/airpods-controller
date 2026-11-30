@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <component type="desktop-application">
-  <id>io.github.TincaFlorin.AirPodsController</id>
+  <id>io.github.TincaFlorin.airpods-controller</id>
   <name>AirPods Controller</name>
   <summary>Control AirPods listening modes and monitor battery on Linux</summary>
   <metadata_license>CC0-1.0</metadata_license>
@@ -21,7 +21,14 @@
     </ul>
   </description>
 
-  <launchable type="desktop-id">io.github.TincaFlorin.AirPodsController.desktop</launchable>
+  <launchable type="desktop-id">io.github.TincaFlorin.airpods-controller.desktop</launchable>
+
+  <screenshots>
+    <screenshot type="default">
+      <image>https://raw.githubusercontent.com/TincaFlorin/airpods-controller/v0.1.0/screenshots/main.png</image>
+      <caption>Battery cards, Noise Control mode switching, and Conversation Awareness in dark mode</caption>
+    </screenshot>
+  </screenshots>
 
   <url type="homepage">https://github.com/TincaFlorin/airpods-controller</url>
   <url type="bugtracker">https://github.com/TincaFlorin/airpods-controller/issues</url>

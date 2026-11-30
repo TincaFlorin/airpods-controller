@@ -14,10 +14,11 @@ import re
 import socket
 import subprocess
 import threading
+import xml.etree.ElementTree as ET
 
 from PySide6.QtBluetooth import QBluetoothDeviceDiscoveryAgent, QBluetoothDeviceInfo
 from PySide6.QtCore import QObject, QSocketNotifier, QTimer, Signal
-from PySide6.QtDBus import QDBusConnection, QDBusMessage
+from PySide6.QtDBus import QDBusConnection, QDBusInterface, QDBusMessage, QDBusVariant
 
 from protocol import (
     AAP_PSM,
@@ -48,6 +49,58 @@ BLE_MIN_RSSI = -75
 BLUETOOTHCTL_LINE_RE = re.compile(r"^Device\s+([0-9A-Fa-f:]{17})\s+(.+)$")
 
 
+def _introspect_bluez_nodes(bus: QDBusConnection, path: str) -> list[str]:
+    """Return child D-Bus node names under `path` on `org.bluez`."""
+    iface = QDBusInterface("org.bluez", path, "org.freedesktop.DBus.Introspectable", bus)
+    reply = iface.call("Introspect")
+    if reply.type() != QDBusMessage.MessageType.ReplyMessage or not reply.arguments():
+        return []
+    try:
+        root = ET.fromstring(str(reply.arguments()[0]))
+    except ET.ParseError:
+        return []
+    return [node.attrib["name"] for node in root.findall("node") if "name" in node.attrib]
+
+
+def _get_bluez_device_prop(bus: QDBusConnection, path: str, prop: str):
+    """Read a single `org.bluez.Device1` property, unwrapping `QDBusVariant` if present."""
+    iface = QDBusInterface("org.bluez", path, "org.freedesktop.DBus.Properties", bus)
+    reply = iface.call("Get", "org.bluez.Device1", prop)
+    if reply.type() == QDBusMessage.MessageType.ReplyMessage and reply.arguments():
+        val = reply.arguments()[0]
+        if isinstance(val, QDBusVariant):
+            val = val.variant()
+        return val
+    return None
+
+
+def _fetch_bluez_devices_via_introspection(bus: QDBusConnection) -> list[dict]:
+    """Enumerate `org.bluez.Device1` properties via `Introspect` + `Properties.Get`.
+
+    Used when `GetManagedObjects` returns an opaque `QDBusArgument` in PySide6 6.12+.
+    """
+    result: list[dict] = []
+    for adapter in _introspect_bluez_nodes(bus, "/org/bluez"):
+        adapter_path = f"/org/bluez/{adapter}"
+        for node in _introspect_bluez_nodes(bus, adapter_path):
+            if not node.startswith("dev_"):
+                continue
+            dev_path = f"{adapter_path}/{node}"
+            address = _get_bluez_device_prop(bus, dev_path, "Address")
+            if not address:
+                continue
+            paired = _get_bluez_device_prop(bus, dev_path, "Paired")
+            if paired is False:
+                continue
+            dev: dict[str, object] = {"Address": str(address)}
+            for prop in ("Name", "Alias", "Modalias"):
+                val = _get_bluez_device_prop(bus, dev_path, prop)
+                if val is not None:
+                    dev[prop] = str(val)
+            result.append(dev)
+    return result
+
+
 def _fetch_bluez_devices() -> list[dict]:
     """Return raw `org.bluez.Device1` property dicts from BlueZ D-Bus, or an empty list."""
     result: list[dict] = []
@@ -69,6 +122,8 @@ def _fetch_bluez_devices() -> list[dict]:
                         dev = interfaces.get("org.bluez.Device1") if isinstance(interfaces, dict) else None
                         if isinstance(dev, dict) and "Address" in dev:
                             result.append(dev)
+                    return result
+            return _fetch_bluez_devices_via_introspection(bus)
     except Exception:
         pass
     return result

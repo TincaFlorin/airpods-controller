@@ -17,7 +17,7 @@ import sys
 from pathlib import Path
 
 from PySide6.QtCore import QByteArray, QRect, QSettings, QSize, QStandardPaths, Qt, QTimer
-from PySide6.QtGui import QAction, QActionGroup, QFont, QFontMetrics, QIcon
+from PySide6.QtGui import QAction, QActionGroup, QColor, QFont, QFontMetrics, QIcon, QPalette
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import (
     QApplication,
@@ -61,7 +61,7 @@ from protocol import (
     get_airpods_model,
 )
 
-APP_ID = "io.github.TincaFlorin.AirPodsController"
+APP_ID = "io.github.TincaFlorin.airpods-controller"
 ICON_PATH = Path(__file__).resolve().parent / "airpods.svg"
 SINGLE_INSTANCE_TIMEOUT_MS = 200
 LOW_BATTERY_THRESHOLD = 20
@@ -932,6 +932,72 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     return args
 
 
+def _build_dark_palette() -> QPalette:
+    """Return a dark Fusion palette for sandboxes where Qt receives only a dark color-scheme hint."""
+    palette = QPalette()
+    window = QColor("#202326")
+    base = QColor("#1b1e21")
+    alt_base = QColor("#262a2e")
+    button = QColor("#2b3035")
+    text = QColor("#f3f4f6")
+    disabled_text = QColor("#7b828b")
+    highlight = QColor("#3b82f6")
+
+    for group in (QPalette.ColorGroup.Active, QPalette.ColorGroup.Inactive):
+        palette.setColor(group, QPalette.ColorRole.Window, window)
+        palette.setColor(group, QPalette.ColorRole.WindowText, text)
+        palette.setColor(group, QPalette.ColorRole.Base, base)
+        palette.setColor(group, QPalette.ColorRole.AlternateBase, alt_base)
+        palette.setColor(group, QPalette.ColorRole.ToolTipBase, button)
+        palette.setColor(group, QPalette.ColorRole.ToolTipText, text)
+        palette.setColor(group, QPalette.ColorRole.PlaceholderText, QColor("#9ca3af"))
+        palette.setColor(group, QPalette.ColorRole.Text, text)
+        palette.setColor(group, QPalette.ColorRole.Button, button)
+        palette.setColor(group, QPalette.ColorRole.ButtonText, text)
+        palette.setColor(group, QPalette.ColorRole.BrightText, QColor("#ffffff"))
+        palette.setColor(group, QPalette.ColorRole.Light, QColor("#3a4046"))
+        palette.setColor(group, QPalette.ColorRole.Midlight, QColor("#31363c"))
+        palette.setColor(group, QPalette.ColorRole.Mid, QColor("#262a2e"))
+        palette.setColor(group, QPalette.ColorRole.Dark, QColor("#15171a"))
+        palette.setColor(group, QPalette.ColorRole.Shadow, QColor("#0d0f11"))
+        palette.setColor(group, QPalette.ColorRole.Link, QColor("#60a5fa"))
+        palette.setColor(group, QPalette.ColorRole.LinkVisited, QColor("#93c5fd"))
+        palette.setColor(group, QPalette.ColorRole.Highlight, highlight)
+        palette.setColor(group, QPalette.ColorRole.HighlightedText, QColor("#ffffff"))
+        palette.setColor(group, QPalette.ColorRole.Accent, highlight)
+
+    palette.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.Window, window)
+    palette.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.WindowText, disabled_text)
+    palette.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.Base, window)
+    palette.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.AlternateBase, alt_base)
+    palette.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.Text, disabled_text)
+    palette.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.Button, QColor("#24282c"))
+    palette.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.ButtonText, disabled_text)
+    palette.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.Highlight, QColor("#374151"))
+    palette.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.HighlightedText, disabled_text)
+    palette.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.PlaceholderText, disabled_text)
+    return palette
+
+
+def _apply_system_color_scheme(
+    app: QApplication, native_palette: QPalette, scheme: Qt.ColorScheme
+) -> None:
+    """Apply a dark palette when the system requests dark mode but Qt kept a light default palette."""
+    if native_palette.color(QPalette.ColorRole.Window).lightness() < 128:
+        return
+    app.setPalette(_build_dark_palette() if scheme == Qt.ColorScheme.Dark else native_palette)
+
+
+def _install_color_scheme_sync(app: QApplication) -> None:
+    """Sync application palette with `QStyleHints.colorScheme()` (needed inside Flatpak portals)."""
+    native_palette = QPalette(app.palette())
+    hints = app.styleHints()
+    _apply_system_color_scheme(app, native_palette, hints.colorScheme())
+    hints.colorSchemeChanged.connect(
+        lambda scheme: _apply_system_color_scheme(app, native_palette, scheme)
+    )
+
+
 def main() -> int:
     """Start the AirPods Controller GUI, or send IPC commands to the existing instance."""
     args = _parse_args(sys.argv[1:])
@@ -940,6 +1006,7 @@ def main() -> int:
     app = QApplication(sys.argv)
     app.setApplicationName("AirPods Controller")
     app.setDesktopFileName(APP_ID)
+    _install_color_scheme_sync(app)
 
     # Resource: Local UNIX domain socket used to enforce a single running GUI instance & CLI IPC
     server_name = _single_instance_socket_path()

@@ -8,6 +8,7 @@ import os
 import socket
 import tempfile
 import unittest
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -221,6 +222,69 @@ class BluetoothTests(unittest.TestCase):
         ):
             self.assertEqual(bluetooth.list_paired_devices(), [])
             self.assertIsNone(bluetooth.get_device_product_id("00:11:22:33:44:55"))
+
+    def test_bluez_introspection_fallback_handles_opaque_managed_objects(self) -> None:
+        from PySide6.QtDBus import QDBusVariant
+
+        reply_opaque = MagicMock()
+        reply_opaque.type.return_value = QDBusMessage.MessageType.ReplyMessage
+        reply_opaque.arguments.return_value = [object()]
+
+        bus = MagicMock()
+        bus.isConnected.return_value = True
+        bus.call.return_value = reply_opaque
+
+        xml_by_path = {
+            "/org/bluez": '<node><node name="hci0"/></node>',
+            "/org/bluez/hci0": (
+                '<node>'
+                '<node name="dev_AA_BB_CC_DD_EE_FF"/>'
+                '<node name="dev_11_22_33_44_55_66"/>'
+                '</node>'
+            ),
+        }
+        props_by_path = {
+            "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF": {
+                "Address": "AA:BB:CC:DD:EE:FF",
+                "Paired": True,
+                "Name": "AirPods Pro 2",
+                "Modalias": "bluetooth:v004Cp2024d06A0",
+            },
+            "/org/bluez/hci0/dev_11_22_33_44_55_66": {
+                "Address": "11:22:33:44:55:66",
+                "Paired": False,
+                "Name": "Nearby Unpaired BLE",
+            },
+        }
+
+        def fake_iface(service: str, path: str, iface_name: str, _bus: object) -> MagicMock:
+            mock_iface = MagicMock()
+
+            def fake_call(method: str, *args: object) -> MagicMock:
+                r = MagicMock()
+                if method == "Introspect" and path in xml_by_path:
+                    r.type.return_value = QDBusMessage.MessageType.ReplyMessage
+                    r.arguments.return_value = [xml_by_path[path]]
+                elif method == "Get" and path in props_by_path and len(args) == 2 and args[1] in props_by_path[path]:
+                    r.type.return_value = QDBusMessage.MessageType.ReplyMessage
+                    r.arguments.return_value = [QDBusVariant(props_by_path[path][str(args[1])])]
+                else:
+                    r.type.return_value = QDBusMessage.MessageType.ErrorMessage
+                    r.arguments.return_value = []
+                return r
+
+            mock_iface.call.side_effect = fake_call
+            return mock_iface
+
+        with (
+            patch("bluetooth.QDBusConnection.systemBus", return_value=bus),
+            patch("bluetooth.QDBusInterface", side_effect=fake_iface),
+        ):
+            self.assertEqual(
+                bluetooth.list_paired_devices(),
+                [("AA:BB:CC:DD:EE:FF", "AirPods Pro 2")],
+            )
+            self.assertEqual(bluetooth.get_device_product_id("aa:bb:cc:dd:ee:ff"), 0x2024)
 
     def test_l2cap_connect_worker_success_and_failure(self) -> None:
         client = bluetooth.L2CAPClient()
@@ -818,6 +882,33 @@ class AppIntegrationTests(unittest.TestCase):
         w._shutdown_resources()
         w.deleteLater()
 
+    def test_system_color_scheme_palette_sync(self) -> None:
+        from PySide6.QtCore import Qt
+        from PySide6.QtGui import QColor, QPalette
+
+        original_palette = QPalette(_APP.palette())
+        try:
+            light_native = QPalette()
+            light_native.setColor(QPalette.ColorRole.Window, QColor("#d6d2d0"))
+            light_native.setColor(QPalette.ColorRole.WindowText, QColor("#000000"))
+            _APP.setPalette(light_native)
+
+            main._apply_system_color_scheme(_APP, light_native, Qt.ColorScheme.Dark)
+            self.assertLess(_APP.palette().color(QPalette.ColorRole.Window).lightness(), 128)
+            self.assertGreater(_APP.palette().color(QPalette.ColorRole.WindowText).lightness(), 128)
+
+            main._apply_system_color_scheme(_APP, light_native, Qt.ColorScheme.Light)
+            self.assertEqual(_APP.palette().color(QPalette.ColorRole.Window).name(), "#d6d2d0")
+
+            # Native dark palettes (e.g. host KDE theme) must not be overridden
+            dark_native = QPalette()
+            dark_native.setColor(QPalette.ColorRole.Window, QColor("#121314"))
+            _APP.setPalette(dark_native)
+            main._apply_system_color_scheme(_APP, dark_native, Qt.ColorScheme.Dark)
+            self.assertEqual(_APP.palette().color(QPalette.ColorRole.Window).name(), "#121314")
+        finally:
+            _APP.setPalette(original_palette)
+
 
 class CLITests(unittest.TestCase):
     def setUp(self) -> None:
@@ -954,6 +1045,140 @@ class CLITests(unittest.TestCase):
         self.assertEqual(s_dev2.recv(1024), protocol.MODE_PACKETS["Off"])
         self.assertEqual(json.loads(stdout2.getvalue())["mode"], "Off")
         s_dev2.close()
+
+    def test_cli_mode_conversation_watch_and_timeout(self) -> None:
+        # 1. mode anc and conversation on send exact AAP packets
+        for argv, expected_pkt, key, expected_val in (
+            (["--json", "--timeout", "2", "mode", "anc"], protocol.MODE_PACKETS["ANC"], "mode", "ANC"),
+            (
+                ["--json", "--timeout", "2", "conversation", "on"],
+                protocol.CONVERSATION_PACKETS[True],
+                "conversation_awareness",
+                True,
+            ),
+        ):
+            s_app, s_dev = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+            s_app.setblocking(False)
+            client = bluetooth.L2CAPClient()
+
+            def fake_conn(mac: str, force: bool = False, c=client, sa=s_app, sd=s_dev) -> None:
+                c._on_connected(c._connect_seq, sa)
+                sd.recv(1024)
+
+            stdout = io.StringIO()
+            with (
+                patch("cli.list_paired_devices", return_value=[("AA:BB:CC:DD:EE:FF", "AirPods Pro 2")]),
+                patch("cli.get_device_product_id", return_value=0x2024),
+                patch.object(client, "connect_to", side_effect=fake_conn),
+                contextlib.redirect_stdout(stdout),
+            ):
+                code = cli.run_cli(argv, client_factory=lambda c=client: c)
+            self.assertEqual(code, 0)
+            received: list[bytes] = []
+            s_dev.setblocking(False)
+            while True:
+                try:
+                    chunk = s_dev.recv(1024)
+                    if not chunk:
+                        break
+                    received.append(chunk)
+                except BlockingIOError:
+                    break
+            self.assertIn(protocol.SET_FEATURES_PACKET, received)
+            self.assertIn(protocol.NOTIFY_REQ_PACKET, received)
+            self.assertEqual(received[-1], expected_pkt)
+            self.assertEqual(json.loads(stdout.getvalue())[key], expected_val)
+            s_dev.close()
+
+        # 2. watch streams NDJSON events and stops cleanly on disconnect/finish
+        s_app_w, s_dev_w = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        s_app_w.setblocking(False)
+        client_w = bluetooth.L2CAPClient()
+
+        def fake_watch_conn(mac: str, force: bool = False) -> None:
+            client_w._on_connected(client_w._connect_seq, s_app_w)
+            s_dev_w.recv(1024)
+            s_dev_w.send(protocol.MODE_PACKETS["Adaptive"])
+            QTimer.singleShot(10, client_w._on_data)
+            QTimer.singleShot(40, s_dev_w.close)
+            QTimer.singleShot(60, client_w._on_data)
+
+        stdout_w = io.StringIO()
+        stderr_w = io.StringIO()
+        with (
+            patch("cli.list_paired_devices", return_value=[("AA:BB:CC:DD:EE:FF", "AirPods Pro 2")]),
+            patch("cli.get_device_product_id", return_value=0x2024),
+            patch.object(client_w, "connect_to", side_effect=fake_watch_conn),
+            contextlib.redirect_stdout(stdout_w),
+            contextlib.redirect_stderr(stderr_w),
+        ):
+            code_w = cli.run_cli(["--json", "watch"], client_factory=lambda: client_w)
+        self.assertEqual(code_w, 1)
+        events = [json.loads(line) for line in stdout_w.getvalue().splitlines() if line.strip()]
+        self.assertEqual(events[0]["event"], "connected")
+        self.assertEqual(events[1], {"event": "mode", "data": "Adaptive"})
+
+        # 3. Connection timeout returns non-zero exit code with error on stderr
+        client_t = bluetooth.L2CAPClient()
+        stderr_t = io.StringIO()
+        with (
+            patch("cli.list_paired_devices", return_value=[("AA:BB:CC:DD:EE:FF", "AirPods Pro 2")]),
+            patch("cli.get_device_product_id", return_value=0x2024),
+            patch.object(client_t, "connect_to"),
+            contextlib.redirect_stderr(stderr_t),
+        ):
+            code_t = cli.run_cli(["--timeout", "0.05", "status"], client_factory=lambda: client_t)
+        self.assertEqual(code_t, 1)
+        self.assertIn("Timed out", stderr_t.getvalue())
+
+
+class PackagingTests(unittest.TestCase):
+    def test_flathub_manifest_metainfo_desktop_and_svg_consistency(self) -> None:
+        root = Path(__file__).resolve().parent.parent
+        app_id = main.APP_ID
+
+        # LICENSE file exists and is MIT
+        license_text = (root / "LICENSE").read_text(encoding="utf-8")
+        self.assertIn("MIT License", license_text)
+
+        # SVG icon is valid XML
+        svg_root = ET.parse(root / "airpods.svg").getroot()
+        self.assertTrue(svg_root.tag.endswith("svg"))
+
+        # .desktop matches APP_ID and launches airpods-controller
+        desktop_text = (root / f"{app_id}.desktop").read_text(encoding="utf-8")
+        self.assertIn("Name=AirPods Controller", desktop_text)
+        self.assertIn("Exec=airpods-controller", desktop_text)
+        self.assertIn(f"Icon={app_id}", desktop_text)
+        self.assertIn(f"StartupWMClass={app_id}", desktop_text)
+
+        # AppStream metainfo XML matches APP_ID, LICENSE, desktop-id, and GitHub URL
+        meta_root = ET.parse(root / f"{app_id}.metainfo.xml").getroot()
+        self.assertEqual(meta_root.findtext("id"), app_id)
+        self.assertEqual(meta_root.findtext("name"), "AirPods Controller")
+        self.assertEqual(meta_root.findtext("project_license"), "MIT")
+        self.assertEqual(meta_root.findtext("launchable"), f"{app_id}.desktop")
+        self.assertIsNotNone(meta_root.find("screenshots/screenshot/image"))
+        self.assertTrue((root / "screenshots" / "main.png").is_file())
+        self.assertIn("TincaFlorin/airpods-controller", meta_root.findtext("url[@type='homepage']") or "")
+        self.assertIsNotNone(meta_root.find("releases/release"))
+
+        # Flathub manifest bundles krb5, PySide6-Essentials + PySide6-Addons, and all repo scripts
+        manifest_text = (root / f"{app_id}.yml").read_text(encoding="utf-8")
+        self.assertIn(f"app-id: {app_id}", manifest_text)
+        self.assertIn("runtime: org.freedesktop.Platform", manifest_text)
+        self.assertIn("command: airpods-controller", manifest_text)
+        self.assertIn("--allow=bluetooth", manifest_text)
+        self.assertIn("--system-talk-name=org.bluez", manifest_text)
+        self.assertNotIn("--socket=session-bus", manifest_text)
+        self.assertNotIn("--socket=system-bus", manifest_text)
+        self.assertIn("name: krb5", manifest_text)
+        self.assertIn("-std=gnu17", manifest_text)
+        self.assertIn("PySide6-Essentials==", manifest_text)
+        self.assertIn("PySide6-Addons==", manifest_text)
+        for mod in ("main.py", "cli.py", "bluetooth.py", "desktop.py", "protocol.py"):
+            self.assertIn(mod, manifest_text)
+            self.assertTrue((root / mod).is_file())
 
 
 if __name__ == "__main__":

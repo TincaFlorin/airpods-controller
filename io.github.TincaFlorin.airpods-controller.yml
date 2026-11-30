@@ -1,6 +1,6 @@
-app-id: io.github.TincaFlorin.AirPodsController
+app-id: io.github.TincaFlorin.airpods-controller
 runtime: org.freedesktop.Platform
-runtime-version: '25.08'
+runtime-version: '26.08'
 sdk: org.freedesktop.Sdk
 command: airpods-controller
 
@@ -11,7 +11,7 @@ finish-args:
   - --device=dri
   - --allow=bluetooth
   - --share=network
-  - --talk-name=org.bluez
+  - --system-talk-name=org.bluez
   - --talk-name=org.mpris.MediaPlayer2.*
   - --talk-name=org.kde.StatusNotifierWatcher
   - --talk-name=org.freedesktop.Notifications
@@ -19,6 +19,10 @@ finish-args:
 modules:
   - name: krb5
     subdir: src
+    build-options:
+      cflags: -std=gnu17
+    make-args:
+      - WARN_CFLAGS=-Wall
     config-opts:
       - --disable-static
       - --disable-rpath
@@ -55,9 +59,9 @@ modules:
     build-commands:
       - install -d /app/lib/airpods-controller
       - install -m644 main.py cli.py bluetooth.py desktop.py protocol.py /app/lib/airpods-controller/
-      - install -Dm644 airpods.svg /app/share/icons/hicolor/scalable/apps/io.github.TincaFlorin.AirPodsController.svg
-      - install -Dm644 io.github.TincaFlorin.AirPodsController.desktop /app/share/applications/io.github.TincaFlorin.AirPodsController.desktop
-      - install -Dm644 io.github.TincaFlorin.AirPodsController.metainfo.xml /app/share/metainfo/io.github.TincaFlorin.AirPodsController.metainfo.xml
+      - install -Dm644 airpods.svg /app/share/icons/hicolor/scalable/apps/io.github.TincaFlorin.airpods-controller.svg
+      - install -Dm644 io.github.TincaFlorin.airpods-controller.desktop /app/share/applications/io.github.TincaFlorin.airpods-controller.desktop
+      - install -Dm644 io.github.TincaFlorin.airpods-controller.metainfo.xml /app/share/metainfo/io.github.TincaFlorin.airpods-controller.metainfo.xml
       - printf '#!/bin/sh\nexec python3 /app/lib/airpods-controller/main.py "$@"\n' > /app/bin/airpods-controller
       - chmod 755 /app/bin/airpods-controller
       - printf '#!/bin/sh\nexec python3 /app/lib/airpods-controller/cli.py "$@"\n' > /app/bin/airpods-cli
