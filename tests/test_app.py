@@ -419,6 +419,38 @@ class DesktopTests(unittest.TestCase):
             )
             self.assertFalse(desktop.is_autostart_enabled(entry_path))
 
+    def test_flatpak_autostart_uses_background_portal(self) -> None:
+        bus = MagicMock()
+        bus.isConnected.return_value = True
+        reply_ok = MagicMock()
+        reply_ok.type.return_value = QDBusMessage.MessageType.ReplyMessage
+        iface = MagicMock()
+        iface.call.return_value = reply_ok
+
+        with (
+            patch("desktop.is_flatpak", return_value=True),
+            patch("desktop.QDBusConnection.sessionBus", return_value=bus),
+            patch("desktop.QDBusInterface", return_value=iface) as mock_iface_cls,
+        ):
+            ok = desktop.set_autostart_enabled(
+                True,
+                "/usr/bin/python3",
+                Path("/app/lib/airpods-controller/main.py"),
+                Path("/app/share/icons/app.svg"),
+            )
+        self.assertTrue(ok)
+        mock_iface_cls.assert_called_once_with(
+            desktop.PORTAL_DEST, desktop.PORTAL_PATH, desktop.PORTAL_BACKGROUND_IFACE, bus
+        )
+        method, parent_win, opts = iface.call.call_args[0]
+        self.assertEqual(method, "RequestBackground")
+        self.assertEqual(parent_win, "")
+        self.assertTrue(opts["autostart"])
+        self.assertEqual(opts["commandline"], ["airpods-controller", "--tray"])
+
+        bus.isConnected.return_value = False
+        self.assertFalse(desktop.set_flatpak_autostart_enabled(False, bus=bus))
+
     def test_send_desktop_notification(self) -> None:
         with patch("desktop.subprocess.Popen") as mock_popen:
             self.assertTrue(desktop.send_desktop_notification("Title", "Body"))
@@ -909,6 +941,28 @@ class AppIntegrationTests(unittest.TestCase):
         finally:
             _APP.setPalette(original_palette)
 
+    def test_flatpak_autostart_preference_sync_and_revert(self) -> None:
+        with patch("main.is_flatpak", return_value=True):
+            w = self._new_window()
+            self.assertFalse(w.autostart_chk.isChecked())
+
+            with patch("main.set_autostart_enabled", return_value=True) as mock_set:
+                w.autostart_chk.setChecked(True)
+            mock_set.assert_called_once()
+            self.assertTrue(w._read_bool_setting("prefs/autostart", False))
+
+            with patch("main.set_autostart_enabled", return_value=False):
+                w.autostart_chk.setChecked(False)
+            self.assertTrue(w.autostart_chk.isChecked())
+            self.assertTrue(w._read_bool_setting("prefs/autostart", False))
+            w._shutdown_resources()
+            w.deleteLater()
+
+            w2 = self._new_window()
+            self.assertTrue(w2.autostart_chk.isChecked())
+            w2._shutdown_resources()
+            w2.deleteLater()
+
 
 class CLITests(unittest.TestCase):
     def setUp(self) -> None:
@@ -1176,6 +1230,8 @@ class PackagingTests(unittest.TestCase):
         self.assertIn("-std=gnu17", manifest_text)
         self.assertIn("PySide6-Essentials==", manifest_text)
         self.assertIn("PySide6-Addons==", manifest_text)
+        self.assertIn("manylinux_2_34_x86_64.whl", manifest_text)
+        self.assertIn("manylinux_2_39_aarch64.whl", manifest_text)
         for mod in ("main.py", "cli.py", "bluetooth.py", "desktop.py", "protocol.py"):
             self.assertIn(mod, manifest_text)
             self.assertTrue((root / mod).is_file())

@@ -1,0 +1,229 @@
+name: Flatpak Repository
+
+on:
+  push:
+    branches: [master]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  test:
+    name: Unit Tests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Install PySide6
+        run: python -m pip install --upgrade pip PySide6
+
+      - name: Run offline unit tests
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: python -m unittest discover -s tests -v
+
+  build:
+    name: Build Flatpak (${{ matrix.arch }})
+    needs: test
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    container:
+      image: ghcr.io/flathub-infra/flatpak-github-actions:freedesktop-26.08
+      options: --privileged
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Prepare CI manifest for current commit
+        run: |
+          python3 - <<'EOF'
+          from pathlib import Path
+          text = Path("io.github.TincaFlorin.airpods-controller.yml").read_text(encoding="utf-8")
+          old_block = "    sources:\n      - type: git\n        url: https://github.com/TincaFlorin/airpods-controller.git"
+          idx = text.index(old_block)
+          new_block = "    sources:\n      - type: dir\n        path: .\n        skip:\n          - .git\n          - __pycache__\n"
+          Path(".ci-manifest.yml").write_text(text[:idx] + new_block, encoding="utf-8")
+          EOF
+
+      - name: Build Flatpak & export bundle
+        uses: flatpak/flatpak-github-actions/flatpak-builder@v6
+        with:
+          manifest-path: .ci-manifest.yml
+          arch: ${{ matrix.arch }}
+          repo-dir: repo
+          bundle: airpods-controller-${{ matrix.arch }}.flatpak
+          build-bundle: true
+          upload-artifact: true
+          artifact-name: airpods-controller-${{ matrix.arch }}.flatpak
+          cache-key: flatpak-builder-${{ matrix.arch }}-${{ hashFiles('io.github.TincaFlorin.airpods-controller.yml') }}
+
+      - name: Upload OSTree repo artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: flatpak-repo-${{ matrix.arch }}
+          path: repo/
+
+  publish:
+    name: Publish Flatpak Repo to GitHub Pages
+    needs: build
+    if: github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    env:
+      GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+      GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+    steps:
+      - name: Install Flatpak & OSTree tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y flatpak ostree gnupg
+
+      - name: Download x86_64 repo
+        uses: actions/download-artifact@v4
+        with:
+          name: flatpak-repo-x86_64
+          path: repo-x86_64
+
+      - name: Download aarch64 repo
+        uses: actions/download-artifact@v4
+        with:
+          name: flatpak-repo-aarch64
+          path: repo-aarch64
+
+      - name: Merge OSTree repos and generate metadata
+        run: |
+          OWNER_LOWER="${GITHUB_REPOSITORY_OWNER,,}"
+          REPO_NAME="${GITHUB_REPOSITORY#*/}"
+          PAGES_URL="https://${OWNER_LOWER}.github.io/${REPO_NAME}"
+
+          ostree init --mode=archive --repo=pages-repo
+          for src in repo-x86_64 repo-aarch64; do
+            REFS=$(ostree refs --repo="$src")
+            if [ -n "$REFS" ]; then
+              ostree pull-local --repo=pages-repo "$src" $REFS
+            fi
+          done
+
+          GPG_KEY_B64=""
+          if [ -n "${GPG_PRIVATE_KEY:-}" ]; then
+            export GNUPGHOME="$(mktemp -d)"
+            printf '%s' "$GPG_PRIVATE_KEY" | gpg --batch --import
+            KEY_ID=$(gpg --list-secret-keys --with-colons | awk -F: '/^sec:/ {print $5; exit}')
+            while IFS= read -r ref; do
+              case "$ref" in
+                app/*)
+                  IFS=/ read -r _ id arch branch <<< "$ref"
+                  flatpak build-sign --arch="$arch" --gpg-sign="$KEY_ID" --gpg-homedir="$GNUPGHOME" pages-repo "$id" "$branch"
+                  ;;
+                runtime/*)
+                  IFS=/ read -r _ id arch branch <<< "$ref"
+                  flatpak build-sign --runtime --arch="$arch" --gpg-sign="$KEY_ID" --gpg-homedir="$GNUPGHOME" pages-repo "$id" "$branch"
+                  ;;
+              esac
+            done < <(ostree refs --repo=pages-repo)
+            flatpak build-update-repo \
+              --title="AirPods Controller" \
+              --comment="AirPods Controller Flatpak repository" \
+              --homepage="https://github.com/${GITHUB_REPOSITORY}" \
+              --gpg-sign="$KEY_ID" \
+              --gpg-homedir="$GNUPGHOME" \
+              --generate-static-deltas \
+              pages-repo
+            GPG_KEY_B64=$(gpg --export "$KEY_ID" | base64 -w 0)
+            INSTALL_CMD="flatpak remote-add --user --if-not-exists --from airpods-controller ${PAGES_URL}/airpods-controller.flatpakrepo"
+          else
+            flatpak build-update-repo \
+              --title="AirPods Controller" \
+              --comment="AirPods Controller Flatpak repository" \
+              --homepage="https://github.com/${GITHUB_REPOSITORY}" \
+              --generate-static-deltas \
+              pages-repo
+            INSTALL_CMD="flatpak remote-add --user --if-not-exists --no-gpg-verify airpods-controller ${PAGES_URL}/"
+          fi
+
+          {
+            echo "[Flatpak Repo]"
+            echo "Version=1"
+            echo "Title=AirPods Controller"
+            echo "Url=${PAGES_URL}/"
+            echo "Homepage=https://github.com/${GITHUB_REPOSITORY}"
+            echo "Comment=Control AirPods listening modes and monitor battery on Linux"
+            if [ -n "$GPG_KEY_B64" ]; then
+              echo "GPGKey=${GPG_KEY_B64}"
+            fi
+          } > pages-repo/airpods-controller.flatpakrepo
+
+          cat > pages-repo/index.html <<HTML
+          <!doctype html>
+          <html lang="en">
+          <head>
+            <meta charset="utf-8" />
+            <meta name="viewport" content="width=device-width, initial-scale=1" />
+            <title>AirPods Controller Flatpak Repository</title>
+            <style>
+              body { font-family: system-ui, sans-serif; max-width: 720px; margin: 3rem auto; padding: 0 1rem; line-height: 1.5; }
+              pre { background: #181a1f; color: #f3f4f6; padding: 1rem; border-radius: 8px; overflow-x: auto; }
+            </style>
+          </head>
+          <body>
+            <h1>AirPods Controller Flatpak Repository</h1>
+            <p>Install AirPods Controller directly from this GitHub Pages Flatpak repository:</p>
+            <pre><code>flatpak remote-add --user --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
+          ${INSTALL_CMD}
+          flatpak install --user airpods-controller io.github.TincaFlorin.airpods-controller</code></pre>
+            <p><a href="https://github.com/${GITHUB_REPOSITORY}">Source repository on GitHub</a></p>
+          </body>
+          </html>
+          HTML
+
+      - name: Upload GitHub Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: pages-repo/
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
+
+  release:
+    name: Attach Flatpak Bundles to GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download x86_64 bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: airpods-controller-x86_64.flatpak
+          path: bundles
+
+      - name: Download aarch64 bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: airpods-controller-aarch64.flatpak
+          path: bundles
+
+      - name: Upload bundles to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: bundles/*.flatpak

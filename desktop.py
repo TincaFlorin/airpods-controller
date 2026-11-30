@@ -17,6 +17,14 @@ from PySide6.QtDBus import QDBusConnection, QDBusInterface, QDBusMessage, QDBusV
 MPRIS_PREFIX = "org.mpris.MediaPlayer2."
 MPRIS_PATH = "/org/mpris/MediaPlayer2"
 MPRIS_PLAYER_IFACE = "org.mpris.MediaPlayer2.Player"
+PORTAL_DEST = "org.freedesktop.portal.Desktop"
+PORTAL_PATH = "/org/freedesktop/portal/desktop"
+PORTAL_BACKGROUND_IFACE = "org.freedesktop.portal.Background"
+
+
+def is_flatpak() -> bool:
+    """Return True when running inside a Flatpak sandbox."""
+    return bool(os.environ.get("FLATPAK_ID")) or Path("/.flatpak-info").is_file()
 
 
 def autostart_desktop_path() -> Path:
@@ -32,18 +40,48 @@ def is_autostart_enabled(path: Path | None = None) -> bool:
     return target.is_file()
 
 
+def set_flatpak_autostart_enabled(
+    enabled: bool,
+    commandline: list[str] | None = None,
+    bus: QDBusConnection | None = None,
+) -> bool:
+    """Request or revoke Flatpak login autostart via `org.freedesktop.portal.Background`."""
+    try:
+        conn = bus or QDBusConnection.sessionBus()
+        if not conn.isConnected():
+            return False
+        iface = QDBusInterface(PORTAL_DEST, PORTAL_PATH, PORTAL_BACKGROUND_IFACE, conn)
+        reply = iface.call(
+            "RequestBackground",
+            "",
+            {
+                "reason": "Start AirPods Controller in the system tray on login",
+                "autostart": enabled,
+                "background": True,
+                "commandline": commandline or ["airpods-controller", "--tray"],
+                "dbus-activatable": False,
+            },
+        )
+        return reply.type() == QDBusMessage.MessageType.ReplyMessage
+    except Exception:
+        return False
+
+
 def set_autostart_enabled(
     enabled: bool,
     python_exe: str,
     script_path: Path,
     icon_path: Path,
     path: Path | None = None,
-) -> None:
-    """Create or remove the XDG autostart `.desktop` entry (launches minimized to tray)."""
+) -> bool:
+    """Create or remove login autostart (via XDG Background Portal in Flatpak, `.desktop` otherwise)."""
+    if path is None and is_flatpak():
+        return set_flatpak_autostart_enabled(enabled)
+
     target = path or autostart_desktop_path()
     if not enabled:
         target.unlink(missing_ok=True)
-        return
+        return True
 
     target.parent.mkdir(parents=True, exist_ok=True)
     content = "\n".join(
@@ -57,11 +95,12 @@ def set_autostart_enabled(
             f"Icon={icon_path}",
             "Terminal=false",
             "Categories=Utility;AudioVideo;",
-            "StartupWMClass=airpods",
+            "StartupWMClass=airpods-controller",
             "",
         ]
     )
     target.write_text(content, encoding="utf-8")
+    return True
 
 
 def send_desktop_notification(title: str, body: str, icon_name: str = "audio-headphones") -> bool:

@@ -40,6 +40,7 @@ from bluetooth import BLEBatteryWatcher, L2CAPClient, get_device_product_id, lis
 from desktop import (
     MPRISController,
     is_autostart_enabled,
+    is_flatpak,
     send_desktop_notification,
     set_autostart_enabled,
 )
@@ -359,7 +360,12 @@ class AirPodsManager(QWidget):
             lambda v: self._write_bool_setting("prefs/low_battery_alerts", v)
         )
         self.autostart_chk = QCheckBox("Start on login")
-        self.autostart_chk.setChecked(is_autostart_enabled())
+        autostart_enabled = (
+            self._read_bool_setting("prefs/autostart", False)
+            if is_flatpak()
+            else is_autostart_enabled()
+        )
+        self.autostart_chk.setChecked(autostart_enabled)
         self.autostart_chk.toggled.connect(self._on_autostart_toggled)
         opts_row_2.addWidget(self.low_batt_chk)
         opts_row_2.addWidget(self.autostart_chk)
@@ -475,7 +481,14 @@ class AirPodsManager(QWidget):
         self.settings.sync()
 
     def _on_autostart_toggled(self, enabled: bool) -> None:
-        set_autostart_enabled(enabled, sys.executable, Path(__file__).resolve(), ICON_PATH)
+        ok = set_autostart_enabled(enabled, sys.executable, Path(__file__).resolve(), ICON_PATH)
+        if not ok:
+            self.autostart_chk.blockSignals(True)
+            self.autostart_chk.setChecked(not enabled)
+            self.autostart_chk.blockSignals(False)
+            return
+        if is_flatpak():
+            self._write_bool_setting("prefs/autostart", enabled)
 
     def refresh_devices(self) -> None:
         """Populate the device dropdown from paired/known Bluetooth devices."""

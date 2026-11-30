@@ -82,9 +82,26 @@ To remove the `.desktop` launcher (including any legacy `airpods-manager.desktop
 ./install.sh uninstall
 ```
 
-## Flatpak Build
+## Flatpak Repository & Build
 
-Build and install locally with `flatpak-builder` (`org.freedesktop.Platform` `26.08` / `x86_64`):
+### Install from GitHub Pages Flatpak Repo
+
+Once GitHub Pages is enabled (**Settings → Pages → Source: GitHub Actions**), `.github/workflows/flatpak-repo.yml` publishes `x86_64` and `aarch64` builds to `https://tincaflorin.github.io/airpods-controller/`:
+
+```bash
+flatpak remote-add --user --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
+# If repository secret GPG_PRIVATE_KEY is configured:
+flatpak remote-add --user --if-not-exists --from airpods-controller https://tincaflorin.github.io/airpods-controller/airpods-controller.flatpakrepo
+# Or without GPG signing:
+flatpak remote-add --user --if-not-exists --no-gpg-verify airpods-controller https://tincaflorin.github.io/airpods-controller/
+flatpak install --user airpods-controller io.github.TincaFlorin.airpods-controller
+```
+
+On `v*` tag pushes, the workflow also attaches `airpods-controller-x86_64.flatpak` and `airpods-controller-aarch64.flatpak` bundles to the GitHub Release.
+
+### Build Locally from Source
+
+Build and install locally with `flatpak-builder` (`org.freedesktop.Platform` `26.08` for `x86_64` and `aarch64`):
 
 ```bash
 flatpak-builder --force-clean --user --install build-dir io.github.TincaFlorin.airpods-controller.yml
