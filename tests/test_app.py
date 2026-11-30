@@ -12,7 +12,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-from PySide6.QtCore import QSettings, QTimer
+from PySide6.QtCore import QEvent, QSettings, QTimer
 from PySide6.QtDBus import QDBusMessage, QDBusVariant
 from PySide6.QtGui import QCloseEvent, QFont, QFontMetrics
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
@@ -26,6 +26,7 @@ import protocol
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 _APP = QApplication.instance() or QApplication([])
+_APP.setQuitOnLastWindowClosed(False)
 
 
 class ProtocolTests(unittest.TestCase):
@@ -539,6 +540,8 @@ class AppIntegrationTests(unittest.TestCase):
         QSettings.setPath(QSettings.Format.NativeFormat, QSettings.Scope.UserScope, self._tmp.name)
 
     def tearDown(self) -> None:
+        _APP.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        _APP.processEvents()
         if self._prev_xdg is None:
             os.environ.pop("XDG_CONFIG_HOME", None)
         else:
@@ -837,6 +840,8 @@ class AppIntegrationTests(unittest.TestCase):
         w.closeEvent(ev2)
         self.assertTrue(ev2.isAccepted())
 
+        w._shutdown_resources()
+        w.hide()
         server.close()
         s_dev.close()
         w.deleteLater()
@@ -976,9 +981,11 @@ class CLITests(unittest.TestCase):
     def setUp(self) -> None:
         self._prev_quit_on_last = _APP.quitOnLastWindowClosed()
         _APP.setQuitOnLastWindowClosed(False)
+        _APP.sendPostedEvents(None, QEvent.Type.DeferredDelete)
         _APP.processEvents()
 
     def tearDown(self) -> None:
+        _APP.sendPostedEvents(None, QEvent.Type.DeferredDelete)
         _APP.processEvents()
         _APP.setQuitOnLastWindowClosed(self._prev_quit_on_last)
 
@@ -1128,29 +1135,33 @@ class CLITests(unittest.TestCase):
                 sd.recv(1024)
 
             stdout = io.StringIO()
-            with (
-                patch("cli.list_paired_devices", return_value=[("AA:BB:CC:DD:EE:FF", "AirPods Pro 2")]),
-                patch("cli.get_device_product_id", return_value=0x2024),
-                patch.object(client, "connect_to", side_effect=fake_conn),
-                contextlib.redirect_stdout(stdout),
-            ):
-                code = cli.run_cli(argv, client_factory=lambda c=client: c)
-            self.assertEqual(code, 0)
-            received: list[bytes] = []
-            s_dev.setblocking(False)
-            while True:
-                try:
-                    chunk = s_dev.recv(1024)
-                    if not chunk:
+            try:
+                with (
+                    patch("cli.list_paired_devices", return_value=[("AA:BB:CC:DD:EE:FF", "AirPods Pro 2")]),
+                    patch("cli.get_device_product_id", return_value=0x2024),
+                    patch("bluetooth.HANDSHAKE_FALLBACK_MS", 50),
+                    patch("cli.HANDSHAKE_SETTLE_MS", 150),
+                    patch.object(client, "connect_to", side_effect=fake_conn),
+                    contextlib.redirect_stdout(stdout),
+                ):
+                    code = cli.run_cli(argv, client_factory=lambda c=client: c)
+                self.assertEqual(code, 0)
+                received: list[bytes] = []
+                s_dev.setblocking(False)
+                while True:
+                    try:
+                        chunk = s_dev.recv(1024)
+                        if not chunk:
+                            break
+                        received.append(chunk)
+                    except BlockingIOError:
                         break
-                    received.append(chunk)
-                except BlockingIOError:
-                    break
-            self.assertIn(protocol.SET_FEATURES_PACKET, received)
-            self.assertIn(protocol.NOTIFY_REQ_PACKET, received)
-            self.assertEqual(received[-1], expected_pkt)
-            self.assertEqual(json.loads(stdout.getvalue())[key], expected_val)
-            s_dev.close()
+                self.assertIn(protocol.SET_FEATURES_PACKET, received)
+                self.assertIn(protocol.NOTIFY_REQ_PACKET, received)
+                self.assertEqual(received[-1], expected_pkt)
+                self.assertEqual(json.loads(stdout.getvalue())[key], expected_val)
+            finally:
+                s_dev.close()
 
         # 2. watch streams NDJSON events and stops cleanly on disconnect/finish
         s_app_w, s_dev_w = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)

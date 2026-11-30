@@ -257,8 +257,8 @@ class AirPodsManager(QWidget):
         self._load_saved_mode()
         self._sync_control_availability()
 
-        QTimer.singleShot(0, self.connect_pods)
-        QTimer.singleShot(0, self.ble_watcher.start)
+        QTimer.singleShot(0, self, self.connect_pods)
+        QTimer.singleShot(0, self.ble_watcher, self.ble_watcher.start)
 
     @staticmethod
     def _load_app_icon() -> QIcon:
