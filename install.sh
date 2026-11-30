@@ -4,7 +4,10 @@ set -e
 APP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 VENV_DIR="$APP_DIR/airpods_venv"
 VENV_PY="$VENV_DIR/bin/python"
-DESKTOP_DIR="$HOME/.local/share/applications"
+DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
+CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
+CACHE_HOME="${XDG_CACHE_HOME:-$HOME/.cache}"
+DESKTOP_DIR="$DATA_HOME/applications"
 DESKTOP_FILE="$DESKTOP_DIR/airpods-controller.desktop"
 
 install_app() {
@@ -34,16 +37,20 @@ EOF
 }
 
 uninstall_app() {
-    rm -f "$DESKTOP_FILE" "$HOME/.config/autostart/airpods-controller.desktop"
+    rm -f \
+        "$DESKTOP_FILE" \
+        "$DESKTOP_DIR/airpods-manager.desktop" \
+        "$CONFIG_HOME/autostart/airpods-controller.desktop" \
+        "$CONFIG_HOME/autostart/airpods-manager.desktop"
     update-desktop-database "$DESKTOP_DIR" 2>/dev/null || true
 
     rm -rf "$VENV_DIR" "$APP_DIR/__pycache__"
     rm -rf \
-        "$HOME/.config/AirPods Controller" \
-        "$HOME/.local/share/AirPods Controller" \
-        "$HOME/.cache/AirPods Controller"
+        "$CONFIG_HOME/AirPods Controller" \
+        "$DATA_HOME/AirPods Controller" \
+        "$CACHE_HOME/AirPods Controller"
 
-    echo "Uninstalled AirPods Controller and cleaned up app data."
+    echo "Uninstalled AirPods Controller and removed desktop entry and app data."
 }
 
 case "${1:-install}" in

@@ -8,15 +8,17 @@ Guidance for AI coding agents working in this repository.
 
 ## Repository Structure
 
-- `main.py` — GUI (`AirPodsManager`, `_EqualButtonRowLayout`), battery cards, `QSystemTrayIcon`, `QSettings` persistence, low-battery notifications, and `QLocalServer` single-instance/CLI IPC entry point (`--mode`, `--cycle-mode`, `--tray`).
+- `main.py` — GUI (`AirPodsManager`, `_EqualButtonRowLayout`), battery cards, `QSystemTrayIcon`, `QSettings` persistence, low-battery notifications, system color-scheme palette sync (`_install_color_scheme_sync`, `_build_dark_palette`), `APP_ID = "io.github.TincaFlorin.airpods-controller"`, and `QLocalServer` single-instance/CLI IPC entry point (`--mode`, `--cycle-mode`, `--tray`).
 - `cli.py` — Headless CLI (`QCoreApplication`, no `QtWidgets`) supporting `devices`, `status`, `mode`, `cycle`, `conversation`, and `watch` with `--mac`, `--timeout`, and `--json`.
-- `bluetooth.py` — BlueZ D-Bus / `bluetoothctl` device discovery and Product ID lookup (`list_paired_devices`, `get_device_product_id`), L2CAP AAP transport (`L2CAPClient`), and BLE battery/model scanning (`BLEBatteryWatcher`).
+- `bluetooth.py` — BlueZ D-Bus (`GetManagedObjects` + `Introspect`/`Properties.Get` fallback) / `bluetoothctl` device discovery and Product ID lookup (`list_paired_devices`, `get_device_product_id`), L2CAP AAP transport (`L2CAPClient`), and BLE battery/model scanning (`BLEBatteryWatcher`).
 - `desktop.py` — Linux desktop integrations: MPRIS2 D-Bus auto-pause/resume (`MPRISController`), `notify-send` notification fallback (`send_desktop_notification`), and XDG autostart `.desktop` management (`is_autostart_enabled`, `set_autostart_enabled`).
 - `protocol.py` — Pure-Python Apple Accessory Protocol (AAP) and BLE Proximity Pairing constants, AirPods generation capability registry (`AIRPODS_MODELS`, `get_airpods_model`), and packet/Modalias parsers (`parse_ble_battery`, `parse_ble_model_id`, `parse_apple_modalias`, `parse_aap_battery`, `parse_aap_mode`, `parse_aap_ear_detection`, `parse_aap_conversation_awareness`, `ble_nibble_to_entry`).
-- `tests/test_app.py` — Offline `unittest` suite covering protocol parsing, generation capability gating, `L2CAPClient` worker/handshake/race guards, `BLEBatteryWatcher`, `MPRISController` (`QDBusVariant` unwrapping), autostart, CLI/IPC, tray minimize/close behavior, battery cards, equal-width mode buttons, preference/mode persistence, and low-battery notifications.
-- `install.sh` — Installs/uninstalls `~/.local/share/applications/airpods-controller.desktop` pointing to `airpods_venv/bin/python` and `airpods.svg`.
+- `tests/test_app.py` — Offline `unittest` suite covering protocol parsing, generation capability gating, BlueZ introspection fallback, `L2CAPClient` worker/handshake/race guards, `BLEBatteryWatcher`, `MPRISController` (`QDBusVariant` unwrapping), autostart, CLI/IPC, tray minimize/close behavior, battery cards, equal-width mode buttons, preference/mode persistence, low-battery notifications, dark-mode palette sync, and Flatpak packaging consistency (`PackagingTests`).
+- `install.sh` — Installs/uninstalls `$XDG_DATA_HOME/applications/airpods-controller.desktop` pointing to `airpods_venv/bin/python` and `airpods.svg`.
+- `io.github.TincaFlorin.airpods-controller.yml` — Flatpak manifest (`org.freedesktop.Platform` `26.08`, `x86_64`, `krb5` with `-std=gnu17` and `WARN_CFLAGS=-Wall`, `PySide6-Essentials==6.12.0` + `PySide6-Addons==6.12.0`).
+- `io.github.TincaFlorin.airpods-controller.desktop` & `io.github.TincaFlorin.airpods-controller.metainfo.xml` — Flatpak desktop launcher and AppStream MetaInfo referencing `screenshots/main.png`.
 - `airpods.svg` — Application icon fallback when no system theme icon matches `APP_ID`.
-- `README.md` — User-facing setup, CLI flags, usage, and feature documentation.
+- `README.md` — User-facing setup, CLI flags, Flatpak build, usage, and feature documentation.
 - `airpods_venv/` — Local Python 3 virtual environment with `PySide6` installed (gitignored).
 
 ## Environment & Commands
@@ -45,13 +47,20 @@ Guidance for AI coding agents working in this repository.
 - **Desktop entry install / uninstall**:
   ```bash
   ./install.sh
-  ./install.sh uninstall   # Note: also removes airpods_venv, __pycache__, autostart entry, and app data dirs
+  ./install.sh uninstall   # Removes desktop/autostart entries (including legacy airpods-manager.desktop), airpods_venv, __pycache__, and XDG config/data/cache dirs
+  ```
+- **Flatpak local build & lint**:
+  ```bash
+  flatpak-builder --force-clean --user --install build-dir io.github.TincaFlorin.airpods-controller.yml
+  flatpak run --command=flatpak-builder-lint org.flatpak.Builder manifest io.github.TincaFlorin.airpods-controller.yml
   ```
 
 ## Architecture & Protocol Notes
 
 - **Single-instance & CLI IPC (`main.py`)**: `main()` uses `QLocalServer` / `QLocalSocket` (`SocketOption.UserAccessOption`) on `airpods-controller-<uid>` inside `QStandardPaths.StandardLocation.RuntimeLocation` (`XDG_RUNTIME_DIR`). Secondary invocations send `MODE:<name>`, `CYCLE`, or `RAISE`.
-- **Device discovery (`bluetooth.py`)**: `list_paired_devices()` queries `org.bluez` (`org.freedesktop.DBus.ObjectManager.GetManagedObjects`) over `QDBusConnection.systemBus()`, falling back to `bluetoothctl devices` if D-Bus fails.
+- **Theme sync (`main.py`)**: `_install_color_scheme_sync()` monitors `QStyleHints.colorScheme()` / `colorSchemeChanged` and applies `_build_dark_palette()` whenever dark mode is requested but the native `QPalette.Window` color is still light (`lightness() >= 128`, e.g., Flatpak `xdgdesktopportal`).
+- **Device discovery (`bluetooth.py`)**: `list_paired_devices()` queries `org.bluez` (`GetManagedObjects`) over `QDBusConnection.systemBus()`. When `GetManagedObjects` returns an opaque `QDBusArgument`, `_fetch_bluez_devices_via_introspection()` enumerates `/org/bluez/<adapter>/dev_*` via `Introspect` + `Properties.Get` (filtering `Paired is False`), falling back to `bluetoothctl devices` if D-Bus fails.
+- **Flatpak permissions (`io.github.TincaFlorin.airpods-controller.yml`)**: Uses `--system-talk-name=org.bluez` (not `--talk-name=org.bluez`, which only applies to session bus) and pairs `--allow=bluetooth` with `--share=network` (without network sharing, `AF_BLUETOOTH` fails with `EAFNOSUPPORT`).
 - **L2CAP (Apple Accessory Protocol, PSM `0x1001`, `bluetooth.py` & `protocol.py`)**:
   - `L2CAPClient._connect_worker()` opens a blocking `AF_BLUETOOTH` / `SOCK_SEQPACKET` / `BTPROTO_L2CAP` socket on a daemon thread, switches it to non-blocking, and emits `_socket_ready` / `_connect_failed` with a `_connect_seq` guard back to the Qt UI thread.
   - `_on_connected()` attaches a `QSocketNotifier` (`Read`), notifies `AirPodsManager` (which stops BLE scanning), and runs the AAP initialization handshake: sends `HANDSHAKE_PACKET`, waits for `HANDSHAKE_ACK_HEADER` (`b"\x01\x00\x04\x00"`) to send `SET_FEATURES_PACKET`, and waits for `FEATURES_ACK_HEADER` (`b"\x04\x00\x04\x00\x2b\x00"`) (with a `HANDSHAKE_FALLBACK_MS` timer fallback) to send `NOTIFY_REQ_PACKET`.
@@ -64,7 +73,7 @@ Guidance for AI coding agents working in this repository.
 ## Conventions & Gotchas
 
 - **PySide6 `Signal(object)` for `int`-keyed dicts**: Never use `Signal(dict)` for pod battery dictionaries (`dict[int, tuple[int, int]]`); Qt's `QVariantMap` conversion rejects non-string keys. Always use `Signal(object)`.
-- **PySide6 `QDBusVariant` unwrapping (`desktop.py`)**: `org.freedesktop.DBus.Properties.Get` via `QDBusInterface.call("Get", ...)` returns a `QDBusVariant` wrapper. Always unwrap `val.variant()` when `isinstance(val, QDBusVariant)` before converting to `str`.
+- **PySide6 `QDBusVariant` & `QDBusArgument` (`desktop.py`, `bluetooth.py`)**: `org.freedesktop.DBus.Properties.Get` via `QDBusInterface.call("Get", ...)` returns a `QDBusVariant` wrapper—always unwrap `val.variant()` when `isinstance(val, QDBusVariant)` before converting. In PySide6 `6.12+`, `GetManagedObjects` and `GetAll` return an opaque `QDBusArgument` (`beginMapEntry()` errors as read-only), so BlueZ enumeration must keep the `Introspect` + `Properties.Get` path alongside the `dict` fast path used by unit tests.
 - **Qt threading & socket cleanup**: Never block the Qt main thread with `socket.connect()`. When closing the L2CAP socket in `L2CAPClient.cleanup_socket()`, always disable and `deleteLater()` `self.notifier` *before* closing the underlying file descriptor.
 - **Equal-dimension mode buttons (`main.py`)**: Listening-mode buttons use `MODE_BUTTON_STYLE` (explicit border/padding/radius on all states so `:checked` does not switch box-model sizing) inside `_EqualButtonRowLayout`, which reserves bold-label width and distributes any pixel remainder into inter-button gaps.
 - **Code style**: Follow existing Python 3 type annotations, concise docstrings, and module-level constants for protocol bytes/timings.

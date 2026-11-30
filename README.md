@@ -7,12 +7,11 @@ A lightweight PySide6 (Qt6) desktop utility and CLI for Linux to manage AirPods 
 - **Noise Control Modes**: Switch between `Off`, `ANC`, `Transparency`, and `Adaptive` over Bluetooth Classic L2CAP (`0x1001`), plus toggle **Conversation Awareness** (`0x28`).
 - **Multi-Generation Support & Capability Gating**: Automatically identifies AirPods 1/2/3/4, AirPods 4 (ANC), AirPods Pro 1/2/3, and AirPods Max (Lightning/USB-C) via BlueZ `Modalias` (with BLE fallback), enabling only the modes, Conversation Awareness, and battery cards (`Left`/`Right`/`Case` vs. single `Headphones`) supported by that generation and current connection state.
 - **Battery Cards & Charging Status**: Displays Left, Right, and Case progress bars and battery percentages, highlighting charging components in green with a `⚡` indicator.
-- **System Tray & Autostart**: Minimizes to the system tray with quick mode-switching actions, live tooltip summary, and a **Start on login** toggle (`~/.config/autostart/airpods-controller.desktop`).
+- **System Tray, Autostart & Theme Sync**: Minimizes to the system tray with quick mode-switching actions, live tooltip summary, a **Start on login** toggle (`~/.config/autostart/airpods-controller.desktop`), and automatic system dark/light palette synchronization via `QStyleHints.colorScheme()`.
 - **Auto-Pause on Ear Removal**: Detects single-bud and dual-bud in-ear status (`0x06 0x00`) and automatically pauses/resumes active MPRIS2 media players (e.g. Spotify, Firefox) over session D-Bus.
 - **Low-Battery Notifications**: Alerts when Left, Right, or Case drops to `≤20%` while discharging.
 - **CLI / Shortcut Control**: Run `--mode <off|anc|transparency|adaptive>`, `--cycle-mode`, or `--tray` to control the running instance via local IPC (ideal for desktop global shortcuts).
-- **Bluetooth Device Selector & BLE Fallback**: Queries BlueZ D-Bus (`org.bluez`) with `bluetoothctl` fallback, retries L2CAP automatically, caches Case battery, and falls back to Apple BLE Proximity Pairing (`0x004C`) advertisements while disconnected.
-
+- **Bluetooth Device Selector & BLE Fallback**: Queries BlueZ D-Bus (`org.bluez` via `GetManagedObjects` with `Introspect` + `Properties.Get` and `bluetoothctl` fallbacks), retries L2CAP automatically, caches Case battery, and falls back to Apple BLE Proximity Pairing (`0x004C`) advertisements while disconnected.
 - **GUI & Headless CLI**: Run `main.py` for the desktop/tray UI (with `--mode`, `--cycle-mode`, `--tray` IPC flags), or run `cli.py` in headless terminals, SSH sessions, and scripts with human-readable or `--json` output.
 
 ## Requirements
@@ -77,15 +76,25 @@ To install the `.desktop` launcher into `~/.local/share/applications/airpods-con
 ./install.sh
 ```
 
-To remove the desktop entry (and autostart entry) and clean up `airpods_venv`, `__pycache__`, and app data directories:
+To remove the `.desktop` launcher (including any legacy `airpods-manager.desktop` entry), autostart entry, `airpods_venv`, `__pycache__`, and app data directories:
 
 ```bash
 ./install.sh uninstall
 ```
 
+## Flatpak Build
+
+Build and install locally with `flatpak-builder` (`org.freedesktop.Platform` `26.08` / `x86_64`):
+
+```bash
+flatpak-builder --force-clean --user --install build-dir io.github.TincaFlorin.airpods-controller.yml
+flatpak run io.github.TincaFlorin.airpods-controller
+flatpak run --command=airpods-cli io.github.TincaFlorin.airpods-controller status
+```
+
 ## Testing
 
-Run the offline `unittest` suite (covers `protocol`, `bluetooth`, `desktop`, and `main` GUI/IPC/persistence with mocked Bluetooth/D-Bus/`socketpair`, no AirPods hardware required):
+Run the offline `unittest` suite (covers `protocol`, `bluetooth`, `desktop`, `main` GUI/IPC/persistence/theme sync, `cli`, and Flatpak metadata with mocked Bluetooth/D-Bus/`socketpair`, no AirPods hardware required):
 
 ```bash
 QT_QPA_PLATFORM=offscreen ./airpods_venv/bin/python -m unittest discover -s tests -v
