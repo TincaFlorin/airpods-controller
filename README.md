@@ -34,7 +34,7 @@ After installation, launch **AirPods Controller** from your application menu (or
 
 ### Option 2: Download from GitHub Releases
 
-1. Download the `.flatpak` file for your computer (`x86_64` for standard PCs/laptops, or `aarch64` for ARM devices) from the [Releases](https://github.com/TincaFlorin/airpods-controller/releases) page.
+1. Download `airpods-controller-x86_64.flatpak` from the [Releases](https://github.com/TincaFlorin/airpods-controller/releases) page.
 2. Open it in your software center, or install it from a terminal:
    ```bash
    flatpak install --user ./airpods-controller-x86_64.flatpak

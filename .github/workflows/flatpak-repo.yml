@@ -47,22 +47,31 @@ jobs:
         run: python -m unittest discover -s tests -v
 
   build:
-    name: Build Flatpak (${{ matrix.arch }})
+    name: Build Flatpak (x86_64)
     needs: test
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: x86_64
-            runner: ubuntu-24.04
-          - arch: aarch64
-            runner: ubuntu-24.04-arm
-    runs-on: ${{ matrix.runner }}
-    container:
-      image: ghcr.io/flathub-infra/flatpak-github-actions:freedesktop-26.08
-      options: --privileged
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+
+      - name: Install Flatpak build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y flatpak flatpak-builder ostree elfutils
+
+      - name: Enable Bubblewrap user namespaces for Ubuntu 24.04 runner
+        run: |
+          if ! bwrap --ro-bind / / true 2>/dev/null; then
+            printf 'abi <abi/4.0>,\ninclude <tunables/global>\n\nprofile bwrap /usr/bin/bwrap flags=(unconfined) {\n  userns,\n}\n' \
+              | sudo tee /etc/apparmor.d/bwrap-flatpak-ci >/dev/null
+            sudo apparmor_parser -r /etc/apparmor.d/bwrap-flatpak-ci
+          fi
+
+      - name: Install Flathub runtime and SDK
+        run: |
+          flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+          flatpak install --user --noninteractive -y flathub \
+            org.freedesktop.Platform//26.08 \
+            org.freedesktop.Sdk//26.08
 
       - name: Prepare CI manifest for current commit
         run: |
@@ -76,25 +85,24 @@ jobs:
           EOF
 
       - name: Build Flatpak & export bundle
-        uses: flatpak/flatpak-github-actions/flatpak-builder@v6
+        run: |
+          flatpak-builder --user --arch=x86_64 --force-clean --default-branch=master --repo=repo flatpak_app .ci-manifest.yml
+          flatpak build-bundle --arch=x86_64 --runtime-repo=https://dl.flathub.org/repo/flathub.flatpakrepo repo airpods-controller-x86_64.flatpak io.github.TincaFlorin.airpods-controller master
+
+      - name: Upload Flatpak bundle artifact
+        uses: actions/upload-artifact@v4
         with:
-          manifest-path: .ci-manifest.yml
-          arch: ${{ matrix.arch }}
-          repo-dir: repo
-          bundle: airpods-controller-${{ matrix.arch }}.flatpak
-          build-bundle: true
-          upload-artifact: true
-          artifact-name: airpods-controller-${{ matrix.arch }}.flatpak
-          cache-key: flatpak-builder-${{ matrix.arch }}-${{ hashFiles('io.github.TincaFlorin.airpods-controller.yml') }}
+          name: airpods-controller-x86_64.flatpak
+          path: airpods-controller-x86_64.flatpak
 
       - name: Archive OSTree repo
-        run: tar -cf "flatpak-repo-${{ matrix.arch }}.tar" -C repo .
+        run: tar -cf "flatpak-repo-x86_64.tar" -C repo .
 
       - name: Upload OSTree repo artifact
         uses: actions/upload-artifact@v4
         with:
-          name: flatpak-repo-${{ matrix.arch }}
-          path: flatpak-repo-${{ matrix.arch }}.tar
+          name: flatpak-repo-x86_64
+          path: flatpak-repo-x86_64.tar
 
   publish:
     name: Build Flatpak Repo Artifact
@@ -115,30 +123,21 @@ jobs:
           name: flatpak-repo-x86_64
           path: artifacts-x86_64
 
-      - name: Download aarch64 repo
-        uses: actions/download-artifact@v4
-        with:
-          name: flatpak-repo-aarch64
-          path: artifacts-aarch64
-
-      - name: Merge OSTree repos and generate metadata
+      - name: Prepare OSTree repo and generate metadata
         run: |
           OWNER_LOWER="${GITHUB_REPOSITORY_OWNER,,}"
           REPO_NAME="${GITHUB_REPOSITORY#*/}"
           PAGES_URL="https://${OWNER_LOWER}.github.io/${REPO_NAME}"
 
-          mkdir -p repo-x86_64 repo-aarch64
+          mkdir -p repo-x86_64
           tar -xf artifacts-x86_64/flatpak-repo-x86_64.tar -C repo-x86_64
-          tar -xf artifacts-aarch64/flatpak-repo-aarch64.tar -C repo-aarch64
 
           ostree init --mode=archive --repo=pages-repo
-          for src in repo-x86_64 repo-aarch64; do
-            mkdir -p "$src/refs/remotes"
-            mapfile -t REFS < <(ostree refs --repo="$src")
-            if [ "${#REFS[@]}" -gt 0 ]; then
-              ostree pull-local --repo=pages-repo "$src" "${REFS[@]}"
-            fi
-          done
+          mkdir -p repo-x86_64/refs/remotes
+          mapfile -t REFS < <(ostree refs --repo=repo-x86_64)
+          if [ "${#REFS[@]}" -gt 0 ]; then
+            ostree pull-local --repo=pages-repo repo-x86_64 "${REFS[@]}"
+          fi
 
           GPG_KEY_B64=""
           if [ -n "${GPG_PRIVATE_KEY:-}" ]; then
@@ -248,12 +247,6 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: airpods-controller-x86_64.flatpak
-          path: bundles
-
-      - name: Download aarch64 bundle
-        uses: actions/download-artifact@v4
-        with:
-          name: airpods-controller-aarch64.flatpak
           path: bundles
 
       - name: Upload bundles to GitHub Release

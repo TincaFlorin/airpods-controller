@@ -1504,7 +1504,6 @@ class PackagingTests(unittest.TestCase):
         self.assertIn("PySide6-Essentials==", manifest_text)
         self.assertIn("PySide6-Addons==", manifest_text)
         self.assertIn("manylinux_2_34_x86_64.whl", manifest_text)
-        self.assertIn("manylinux_2_39_aarch64.whl", manifest_text)
         for mod in ("src/main.py", "src/cli.py", "src/bluetooth.py", "src/desktop.py", "src/protocol.py"):
             self.assertIn(mod, manifest_text)
             self.assertTrue((root / mod).is_file())
