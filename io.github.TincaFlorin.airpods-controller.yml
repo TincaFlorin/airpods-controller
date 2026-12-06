@@ -34,7 +34,10 @@ modules:
       - /share/examples
     sources:
       - type: archive
-        url: https://kerberos.org/dist/krb5/1.22/krb5-1.22.3.tar.gz
+        url: https://web.mit.edu/kerberos/dist/krb5/1.22/krb5-1.22.3.tar.gz
+        mirror-urls:
+          - https://deb.debian.org/debian/pool/main/k/krb5/krb5_1.22.3.orig.tar.gz
+          - https://kerberos.org/dist/krb5/1.22/krb5-1.22.3.tar.gz
         sha256: fe90af8441ad9fa9b064b8e53077cefb782a96f8a68276b031dc54af1789ff0b
 
   - name: python3-pyside6
