@@ -120,6 +120,10 @@ class ProtocolTests(unittest.TestCase):
             {protocol.POD_LEFT: (80, protocol.STATUS_DISCHARGING)},
         )
 
+        # Unknown-only pod IDs are filtered out so UI does not reset valid cards
+        unknown_pod = b"\x04\x00\x04\x00\x04\x00\x01\x7f\x00\x50\x02\x00"
+        self.assertIsNone(protocol.parse_aap_battery(unknown_pod))
+
     def test_parse_ble_battery_flipped_unflipped_and_invalid(self) -> None:
         self.assertIsNone(protocol.parse_ble_battery(b"\x07\x19" + b"\x00" * 10))
         self.assertIsNone(protocol.parse_ble_battery(b"\x01\x02" + b"\x00" * 25))
@@ -212,6 +216,13 @@ class BluetoothTests(unittest.TestCase):
                 },
                 "/org/bluez/hci0/dev_11": {
                     "org.bluez.Device1": {"Address": "11:22:33:44:55:66", "Alias": "Speaker"}
+                },
+                "/org/bluez/hci0/dev_22": {
+                    "org.bluez.Device1": {
+                        "Address": "22:33:44:55:66:77",
+                        "Alias": "Unpaired BLE",
+                        "Paired": False,
+                    }
                 },
             }
         ]
@@ -320,12 +331,14 @@ class BluetoothTests(unittest.TestCase):
 
     def test_l2cap_connect_worker_success_and_failure(self) -> None:
         client = bluetooth.L2CAPClient()
+        client._socket_ready.disconnect(client._on_connected)
         ready_events: list[tuple[int, object]] = []
         failed_events: list[tuple[int, str]] = []
         client._socket_ready.connect(lambda seq, s: ready_events.append((seq, s)))
         client._connect_failed.connect(lambda seq, err: failed_events.append((seq, err)))
 
         mock_sock = MagicMock()
+        client._connect_seq = 7
         with (
             patch("bluetooth.socket.AF_BLUETOOTH", 31, create=True),
             patch("bluetooth.socket.BTPROTO_L2CAP", 0, create=True),
@@ -347,6 +360,19 @@ class BluetoothTests(unittest.TestCase):
             client._connect_worker("AA:BB:CC:DD:EE:FF", 8)
         failing_sock.close.assert_called_once()
         self.assertEqual(failed_events, [(8, "Host is down")])
+
+        # Socket connected after close() / superseded seq is closed immediately without emitting
+        stale_sock = MagicMock()
+        ready_events.clear()
+        with (
+            patch("bluetooth.socket.AF_BLUETOOTH", 31, create=True),
+            patch("bluetooth.socket.BTPROTO_L2CAP", 0, create=True),
+            patch("bluetooth.socket.socket", return_value=stale_sock),
+        ):
+            client._connect_seq = 9
+            client._connect_worker("AA:BB:CC:DD:EE:FF", 8)
+        stale_sock.close.assert_called_once()
+        self.assertEqual(ready_events, [])
         client.close()
 
     def test_l2cap_fallback_force_reconnect_and_errors(self) -> None:
@@ -450,6 +476,17 @@ class BluetoothTests(unittest.TestCase):
             self.assertFalse(watcher._restart_timer.isActive())
             mock_stop.assert_called_once()
 
+            # Transient BLE errors schedule a restart while enabled, except unsupported platform/method
+            from PySide6.QtBluetooth import QBluetoothDeviceDiscoveryAgent
+
+            watcher._enabled = True
+            watcher._on_error(QBluetoothDeviceDiscoveryAgent.Error.PoweredOffError)
+            self.assertTrue(watcher._restart_timer.isActive())
+            watcher._restart_timer.stop()
+            watcher._on_error(QBluetoothDeviceDiscoveryAgent.Error.UnsupportedPlatformError)
+            self.assertFalse(watcher._restart_timer.isActive())
+            watcher._enabled = False
+
 
 class DesktopTests(unittest.TestCase):
     def test_autostart_path_and_toggle(self) -> None:
@@ -540,6 +577,8 @@ class DesktopTests(unittest.TestCase):
                     Path("/tmp/airpods.svg"),
                     entry_path,
                 )
+            with self.assertRaises(ValueError):
+                desktop._sanitize_desktop_value("/tmp/bad\x00path")
 
     def test_send_desktop_notification(self) -> None:
         import threading
@@ -775,8 +814,8 @@ class AppIntegrationTests(unittest.TestCase):
             self.assertEqual(cm.exception.code, 0)
             self.assertIn(protocol.APP_VERSION, ver_out.getvalue())
 
-        # Non-finite or negative CLI timeouts are rejected cleanly
-        for bad_timeout in ("inf", "nan", "-1"):
+        # Non-finite, negative, or huge CLI timeouts are rejected cleanly
+        for bad_timeout in ("inf", "nan", "-1", "1e15"):
             err_buf = io.StringIO()
             with contextlib.redirect_stderr(err_buf), self.assertRaises(SystemExit) as cm:
                 cli.build_parser().parse_args(["--timeout", bad_timeout, "status"])
@@ -1085,6 +1124,34 @@ class AppIntegrationTests(unittest.TestCase):
         self.assertEqual(w.batt_lbl.text(), "L: 80% | R: 90% | Case: 50% (BLE)")
         self.assertEqual(w.device_model_lbl.text(), "Model: AirPods (1st Gen)")
         self.assertEqual(w.mode_lbl.text(), "Mode: Not supported (AirPods (1st Gen))")
+        # Passive BLE must not poison _last_case
+        self.assertIsNone(w._last_case)
+        w._shutdown_resources()
+        w.deleteLater()
+
+        # Passive BLE frames are ignored when no device is selected or when BlueZ-confirmed model mismatches
+        w_empty = self._new_window(devices=[], product_id=None)
+        w_empty.ble_watcher._on_device(near_info)
+        self.assertEqual(w_empty.batt_lbl.text(), main.NO_DEVICE_PLACEHOLDER)
+        w_empty._shutdown_resources()
+        w_empty.deleteLater()
+
+        w_pro2 = self._new_window(product_id=0x2024)
+        w_pro2.ble_watcher._on_device(near_info)
+        self.assertEqual(w_pro2.batt_lbl.text(), "Battery: Disconnected")
+        w_pro2._shutdown_resources()
+        w_pro2.deleteLater()
+
+    def test_conversation_awareness_reverts_on_send_failure(self) -> None:
+        w = self._new_window(product_id=0x2024)
+        w._sync_conversation_awareness(False)
+        # Simulate Qt toggling checkbox to True before clicked(True) fires while send fails
+        w.conv_chk.setChecked(True)
+        with patch.object(w.l2cap, "send_packet", return_value=False):
+            w._toggle_conversation_awareness(True)
+        self.assertFalse(w.conv_chk.isChecked())
+        if w._tray_conv_action is not None:
+            self.assertFalse(w._tray_conv_action.isChecked())
         w._shutdown_resources()
         w.deleteLater()
 
@@ -1325,18 +1392,26 @@ class CLITests(unittest.TestCase):
         self.assertEqual(status_data["ear_detection"]["secondary"], "out_of_ear")
         self.assertTrue(status_data["conversation_awareness"])
 
-        # 2. Unsupported mode/conversation rejected cleanly for AirPods Pro 1 (0x200E)
+        # 2. Unsupported mode/conversation rejected cleanly for AirPods Pro 1 (0x200E) and closes resources
         stderr = io.StringIO()
+        pro1_clients: list[bluetooth.L2CAPClient] = []
+
+        def make_pro1_client() -> bluetooth.L2CAPClient:
+            c = bluetooth.L2CAPClient()
+            pro1_clients.append(c)
+            return c
+
         with (
             patch("cli.list_paired_devices", return_value=[("AA:BB:CC:DD:EE:FF", "AirPods Pro 1")]),
             patch("cli.get_device_product_id", return_value=0x200E),
             contextlib.redirect_stderr(stderr),
         ):
-            code_mode = cli.run_cli(["mode", "adaptive"])
-            code_conv = cli.run_cli(["conversation", "on"])
+            code_mode = cli.run_cli(["mode", "adaptive"], client_factory=make_pro1_client)
+            code_conv = cli.run_cli(["conversation", "on"], client_factory=make_pro1_client)
         self.assertEqual(code_mode, 1)
         self.assertEqual(code_conv, 1)
         self.assertIn("not supported", stderr.getvalue())
+        self.assertTrue(all(c._closed for c in pro1_clients))
 
         # 3. cycle skips Adaptive on AirPods Pro 1 (Transparency -> Off)
         s_app2, s_dev2 = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)

@@ -102,6 +102,7 @@ POD_SINGLE = 1
 POD_RIGHT = 2
 POD_LEFT = 4
 POD_CASE = 8
+VALID_POD_IDS = frozenset((POD_SINGLE, POD_RIGHT, POD_LEFT, POD_CASE))
 
 # Battery charging/connection states reported by both AAP and BLE parsing
 STATUS_CHARGING = 1
@@ -214,7 +215,11 @@ def parse_aap_battery(data: bytes) -> dict[int, tuple[int, int]] | None:
         return None
     # Starting at byte 7, each pod occupies a 5-byte record: [pod_id, ?, level, status, ?]
     limit = min(len(data) - 4, 7 + count * 5)
-    pods = {data[i]: (data[i + 2], data[i + 3]) for i in range(7, limit, 5)}
+    pods = {
+        data[i]: (data[i + 2], data[i + 3])
+        for i in range(7, limit, 5)
+        if data[i] in VALID_POD_IDS
+    }
     return pods or None
 
 

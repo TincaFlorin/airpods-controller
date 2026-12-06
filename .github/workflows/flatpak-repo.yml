@@ -142,8 +142,14 @@ jobs:
           GPG_KEY_B64=""
           if [ -n "${GPG_PRIVATE_KEY:-}" ]; then
             export GNUPGHOME="$(mktemp -d)"
+            chmod 700 "$GNUPGHOME"
+            trap 'gpgconf --kill gpg-agent >/dev/null 2>&1 || true; rm -rf "$GNUPGHOME"' EXIT
             printf '%s' "$GPG_PRIVATE_KEY" | gpg --batch --import
             KEY_ID=$(gpg --list-secret-keys --with-colons | awk -F: '/^sec:/ {print $5; exit}')
+            if [ -z "$KEY_ID" ]; then
+              echo "Error: No secret GPG key found after importing GPG_PRIVATE_KEY." >&2
+              exit 1
+            fi
             while IFS= read -r ref; do
               case "$ref" in
                 app/*)
@@ -250,6 +256,16 @@ jobs:
           path: bundles
 
       - name: Upload bundles to GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          files: bundles/*.flatpak
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ github.ref_name }}
+          REPO_SLUG: ${{ github.repository }}
+        run: |
+          if gh release view "$TAG_NAME" --repo "$REPO_SLUG" >/dev/null 2>&1; then
+            gh release upload "$TAG_NAME" bundles/*.flatpak --clobber --repo "$REPO_SLUG"
+          else
+            gh release create "$TAG_NAME" bundles/*.flatpak \
+              --repo "$REPO_SLUG" \
+              --title "AirPods Controller ${TAG_NAME}" \
+              --generate-notes
+          fi

@@ -126,7 +126,7 @@ def _fetch_bluez_devices() -> list[dict]:
                 if isinstance(managed, dict):
                     for interfaces in managed.values():
                         dev = interfaces.get("org.bluez.Device1") if isinstance(interfaces, dict) else None
-                        if isinstance(dev, dict) and "Address" in dev:
+                        if isinstance(dev, dict) and "Address" in dev and dev.get("Paired") is not False:
                             result.append(dev)
                     log.debug("BlueZ GetManagedObjects returned %d devices", len(result))
                     return result
@@ -286,6 +286,12 @@ class L2CAPClient(QObject):
             sock.connect((mac, AAP_PSM))
             # Switch to non-blocking before handing off to Qt's QSocketNotifier event loop
             sock.setblocking(False)
+            if self._closed or seq != self._connect_seq:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+                return
             self._socket_ready.emit(seq, sock)
         except Exception as exc:
             if sock is not None:
@@ -495,6 +501,16 @@ class BLEBatteryWatcher(QObject):
 
     def _on_error(self, error) -> None:
         log.debug("BLE discovery error (%s): %s", error, self._agent.errorString())
+        if (
+            self._enabled
+            and error
+            not in (
+                QBluetoothDeviceDiscoveryAgent.Error.UnsupportedPlatformError,
+                QBluetoothDeviceDiscoveryAgent.Error.UnsupportedDiscoveryMethod,
+            )
+            and not self._restart_timer.isActive()
+        ):
+            self._restart_timer.start(BLE_RESTART_DELAY_MS)
 
     def _on_device(self, info: QBluetoothDeviceInfo, *_) -> None:
         rssi = info.rssi()

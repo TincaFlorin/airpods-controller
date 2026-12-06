@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-set -e
+set -euo pipefail
 
 APP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 VENV_DIR="$APP_DIR/airpods_venv"
@@ -13,6 +13,11 @@ DESKTOP_FILE="$DESKTOP_DIR/airpods-controller.desktop"
 install_app() {
     if [ ! -x "$VENV_PY" ]; then
         echo "Error: Could not find $VENV_PY" >&2
+        exit 1
+    fi
+
+    if [[ "$APP_DIR" =~ [\"\`\$\\[:cntrl:]] ]]; then
+        echo "Error: Repository path contains unsafe characters for a .desktop Exec entry: $APP_DIR" >&2
         exit 1
     fi
 
@@ -34,7 +39,7 @@ Categories=Utility;AudioVideo;
 StartupWMClass=io.github.TincaFlorin.airpods-controller
 EOF
 
-    chmod +x "$DESKTOP_FILE"
+    chmod 644 "$DESKTOP_FILE"
     update-desktop-database "$DESKTOP_DIR" 2>/dev/null || true
     echo "Installed using $VENV_PY!"
 }

@@ -81,9 +81,9 @@ def set_flatpak_autostart_enabled(
 
 
 def _sanitize_desktop_value(value: str) -> str:
-    """Reject control line breaks that could inject additional `.desktop` keys."""
-    if "\n" in value or "\r" in value:
-        raise ValueError("Desktop entry value must not contain newline characters")
+    """Reject control line breaks and NUL bytes that could corrupt or inject `.desktop` keys."""
+    if "\n" in value or "\r" in value or "\x00" in value:
+        raise ValueError("Desktop entry value must not contain newline or NUL characters")
     return value
 
 

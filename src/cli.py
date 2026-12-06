@@ -43,6 +43,7 @@ from protocol import (
 log = logging.getLogger("airpods.cli")
 
 DEFAULT_TIMEOUT_SEC = 5.0
+MAX_TIMEOUT_SEC = 2_147_483.0
 HANDSHAKE_SETTLE_MS = 450
 STATUS_SETTLE_MS = 350
 POST_SEND_WAIT_MS = 200
@@ -255,8 +256,8 @@ class _CLISession:
 
     def run_set_mode(self, target_mode: str) -> int:
         if target_mode not in self.model.supported_modes:
-            self.error_message = f"Mode '{target_mode}' is not supported on {self.model.name}."
-            return 1
+            self._finish(1, f"Mode '{target_mode}' is not supported on {self.model.name}.")
+            return self.exit_code
 
         send_timer = self._new_timer(lambda: None)
         done_timer = self._new_timer(lambda: None)
@@ -300,8 +301,8 @@ class _CLISession:
     def run_cycle_mode(self) -> int:
         supported = [m for m in MODE_ORDER if m in self.model.supported_modes]
         if not supported:
-            self.error_message = f"Listening modes are not supported on {self.model.name}."
-            return 1
+            self._finish(1, f"Listening modes are not supported on {self.model.name}.")
+            return self.exit_code
 
         send_timer = self._new_timer(lambda: None)
         done_timer = self._new_timer(lambda: None)
@@ -352,10 +353,8 @@ class _CLISession:
 
     def run_conversation(self, enabled: bool) -> int:
         if not self.model.supports_conversation_awareness:
-            self.error_message = (
-                f"Conversation Awareness is not supported on {self.model.name}."
-            )
-            return 1
+            self._finish(1, f"Conversation Awareness is not supported on {self.model.name}.")
+            return self.exit_code
 
         send_timer = self._new_timer(lambda: None)
         done_timer = self._new_timer(lambda: None)
@@ -435,23 +434,29 @@ class _CLISession:
         def on_conv(enabled: bool) -> None:
             emit_event("conversation_awareness", enabled if self.as_json else ("On" if enabled else "Off"))
 
-        sig_read, sig_write = socket.socketpair()
-        sig_read.setblocking(False)
-        sig_write.setblocking(False)
-        prev_sigint = signal.getsignal(signal.SIGINT)
-        prev_wakeup_fd = signal.set_wakeup_fd(sig_write.fileno(), warn_on_full_buffer=False)
-        signal.signal(signal.SIGINT, lambda *_: None)
-        sig_notifier = QSocketNotifier(sig_read.fileno(), QSocketNotifier.Type.Read)
+        sig_read = None
+        sig_write = None
+        sig_notifier = None
+        prev_sigint = None
+        prev_wakeup_fd = None
 
         def on_sigint() -> None:
             try:
-                sig_read.recv(64)
+                if sig_read is not None:
+                    sig_read.recv(64)
             except OSError:
                 pass
             self._finish(0)
 
-        sig_notifier.activated.connect(on_sigint)
         try:
+            sig_read, sig_write = socket.socketpair()
+            sig_read.setblocking(False)
+            sig_write.setblocking(False)
+            prev_sigint = signal.getsignal(signal.SIGINT)
+            prev_wakeup_fd = signal.set_wakeup_fd(sig_write.fileno(), warn_on_full_buffer=False)
+            signal.signal(signal.SIGINT, lambda *_: None)
+            sig_notifier = QSocketNotifier(sig_read.fileno(), QSocketNotifier.Type.Read)
+            sig_notifier.activated.connect(on_sigint)
             self.client.connected.connect(on_connected)
             self.client.battery_received.connect(on_battery)
             self.client.mode_received.connect(on_mode)
@@ -460,12 +465,17 @@ class _CLISession:
             self.client.connect_to(self.mac)
             self.app.exec()
         finally:
-            sig_notifier.setEnabled(False)
-            sig_notifier.deleteLater()
-            signal.set_wakeup_fd(prev_wakeup_fd)
-            signal.signal(signal.SIGINT, prev_sigint)
-            sig_read.close()
-            sig_write.close()
+            if sig_notifier is not None:
+                sig_notifier.setEnabled(False)
+                sig_notifier.deleteLater()
+            if prev_wakeup_fd is not None:
+                signal.set_wakeup_fd(prev_wakeup_fd)
+            if prev_sigint is not None:
+                signal.signal(signal.SIGINT, prev_sigint)
+            if sig_read is not None:
+                sig_read.close()
+            if sig_write is not None:
+                sig_write.close()
         return self.exit_code
 
 
@@ -475,8 +485,10 @@ def _parse_timeout(raw: str) -> float:
         val = float(raw)
     except ValueError as exc:
         raise argparse.ArgumentTypeError(f"invalid timeout value: {raw!r}") from exc
-    if not math.isfinite(val) or val < 0:
-        raise argparse.ArgumentTypeError(f"timeout must be a finite number >= 0, got {raw!r}")
+    if not math.isfinite(val) or val < 0 or val > MAX_TIMEOUT_SEC:
+        raise argparse.ArgumentTypeError(
+            f"timeout must be a finite number between 0 and {int(MAX_TIMEOUT_SEC)}, got {raw!r}"
+        )
     return val
 
 

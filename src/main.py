@@ -249,6 +249,7 @@ class AirPodsManager(QWidget):
         self._last_pods: dict[int, tuple[int, int]] = {}
         self._last_battery_is_ble = False
         self._current_mode: str | None = None
+        self._conversation_awareness: bool = False
         self._pending_cli_mode = initial_mode
         self._last_ears: tuple[int, int] | None = None
         self._low_notified: set[int] = set()
@@ -388,7 +389,7 @@ class AirPodsManager(QWidget):
         self.conv_chk.clicked.connect(self._toggle_conversation_awareness)
         self.autopause_chk = QCheckBox("Auto-pause on ear removal")
         self.autopause_chk.setChecked(self._read_bool_setting("prefs/auto_pause", True))
-        self.autopause_chk.toggled.connect(lambda v: self._write_bool_setting("prefs/auto_pause", v))
+        self.autopause_chk.toggled.connect(self._on_autopause_toggled)
         opts_row_1.addWidget(self.conv_chk)
         opts_row_1.addWidget(self.autopause_chk)
         layout.addLayout(opts_row_1)
@@ -521,6 +522,11 @@ class AirPodsManager(QWidget):
         self.settings.setValue("ui/geometry", self.saveGeometry())
         self.settings.sync()
 
+    def _on_autopause_toggled(self, enabled: bool) -> None:
+        self._write_bool_setting("prefs/auto_pause", enabled)
+        if not enabled:
+            self.mpris.clear()
+
     def _on_autostart_toggled(self, enabled: bool) -> None:
         ok = set_autostart_enabled(enabled, sys.executable, Path(__file__).resolve(), ICON_PATH)
         if not ok:
@@ -579,6 +585,8 @@ class AirPodsManager(QWidget):
 
     def _on_ble_model_detected(self, model_id: int) -> None:
         """Use BLE Proximity Pairing model bytes as a fallback when BlueZ Modalias is unavailable."""
+        if not self._selected_mac():
+            return
         if not self._model_from_bluez:
             detected = get_airpods_model(model_id)
             if detected != self._model:
@@ -611,7 +619,7 @@ class AirPodsManager(QWidget):
         conv_supported = self._model.supports_conversation_awareness
         self.conv_chk.setEnabled(connected and conv_supported)
         if not conv_supported:
-            self.conv_chk.setChecked(False)
+            self._sync_conversation_awareness(False)
             self.conv_chk.setToolTip(f"Not supported on {self._model.name}")
         elif not connected:
             self.conv_chk.setToolTip("Connect to AirPods to toggle Conversation Awareness")
@@ -721,6 +729,21 @@ class AirPodsManager(QWidget):
 
     def _on_ble_battery(self, pods: dict[int, tuple[int, int]]) -> None:
         if not self.l2cap.is_connected():
+            if not self._selected_mac():
+                return
+            ble_pid = self.ble_watcher.last_model_id
+            if (
+                self._model_from_bluez
+                and self._model.product_id is not None
+                and ble_pid is not None
+                and ble_pid != self._model.product_id
+            ):
+                log.debug(
+                    "Ignoring passive BLE frame (ble_pid=0x%04X, expected=0x%04X)",
+                    ble_pid,
+                    self._model.product_id,
+                )
+                return
             self._update_battery(pods, is_ble=True)
             return
         if not self._waiting_for_ble_case or not self._model.has_case:
@@ -750,6 +773,9 @@ class AirPodsManager(QWidget):
         self._last_case = None
         self._last_pods = {}
         self._low_notified.clear()
+        self._last_ears = None
+        self.mpris.clear()
+        self._sync_conversation_awareness(False)
         self.batt_lbl.setText("Battery: Disconnected")
         for pod_id, bar in self._pod_bars.items():
             bar.setValue(0)
@@ -843,15 +869,16 @@ class AirPodsManager(QWidget):
         if self.l2cap.send_packet(CONVERSATION_PACKETS[bool(checked)]):
             self._sync_conversation_awareness(bool(checked))
         else:
-            self._sync_conversation_awareness(self.conv_chk.isChecked())
+            self._sync_conversation_awareness(self._conversation_awareness)
 
     def _on_conversation_awareness(self, enabled: bool) -> None:
         self._sync_conversation_awareness(enabled)
 
     def _sync_conversation_awareness(self, enabled: bool) -> None:
-        self.conv_chk.setChecked(enabled)
+        self._conversation_awareness = bool(enabled)
+        self.conv_chk.setChecked(self._conversation_awareness)
         if self._tray_conv_action is not None:
-            self._tray_conv_action.setChecked(enabled)
+            self._tray_conv_action.setChecked(self._conversation_awareness)
 
     def _on_ear_detection(self, ears: tuple[int, int]) -> None:
         """Pause active MPRIS2 media when an earbud is removed and resume when replaced."""
@@ -859,7 +886,9 @@ class AirPodsManager(QWidget):
         both_in = primary == EAR_IN_EAR and secondary == EAR_IN_EAR
         any_in = primary == EAR_IN_EAR or secondary == EAR_IN_EAR
 
-        if self.autopause_chk.isChecked():
+        if not self.autopause_chk.isChecked():
+            self.mpris.clear()
+        else:
             if self._last_ears is None:
                 # If AirPods did not emit an initial (0, 0) packet before one bud was removed
                 if ears in ((EAR_IN_EAR, EAR_OUT_OF_EAR), (EAR_OUT_OF_EAR, EAR_IN_EAR)):
@@ -975,8 +1004,9 @@ class AirPodsManager(QWidget):
 
         case_entry = pods.get(POD_CASE)
         if case_entry is not None and case_entry[1] != STATUS_DISCONNECTED and case_entry[0] <= 100:
-            self._last_case = case_entry
-            self._stop_ble_case_fallback()
+            if not is_ble:
+                self._last_case = case_entry
+                self._stop_ble_case_fallback()
         else:
             if not is_ble and self.l2cap.is_connected():
                 bud_in_case = any(
